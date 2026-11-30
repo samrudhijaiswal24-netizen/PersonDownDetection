@@ -60,5 +60,32 @@ cameras:
   cam1_chute09:
     resolution: [720, 480]
     description: "MCFD chute09 camera view with table/chair occlusion"
-    status: "REQUIRES_MANUAL_REVIEW"
-    zones: []
+    status: "VALIDATED"
+    zones:
+      - name: "chair_table_zone"
+        type: "BED_SOFA_ZONE"
+        description: "Dining table and chairs area in middle foreground"
+        polygon:
+          - [360, 180]
+          - [520, 180]
+          - [520, 380]
+          - [360, 380]
+
+      - name: "sofa_zone"
+        type: "BED_SOFA_ZONE"
+        description: "Living room sofa area on the right side"
+        polygon:
+          - [520, 220]
+          - [715, 220]
+          - [715, 460]
+          - [520, 460]
+
+      - name: "floor_zone"
+        type: "FLOOR_ZONE"
+        description: "Visible central living room floor area"
+        polygon:
+          - [80, 140]
+          - [360, 130]
+          - [360, 420]
+          - [150, 420]
+          - [70, 240]

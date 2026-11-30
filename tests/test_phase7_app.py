@@ -166,14 +166,15 @@ class TestCandidateEventManagement:
         assert active_event is not None
         assert active_event["status"] == "ACTIVE"
 
-        # 2. Recovery frame resets candidate
-        upd = tracker.update(
-            frame_idx=46,
-            event_classification="NORMAL_ACTIVITY",
-            posture="STANDING",
-            has_person=True,
-            zone_type="FLOOR_ZONE",
-        )
+        # 2. Recovery: 5 consecutive verified upright frames reset candidate
+        for f in range(46, 51):
+            upd = tracker.update(
+                frame_idx=f,
+                event_classification="NORMAL_ACTIVITY",
+                posture="STANDING",
+                has_person=True,
+                zone_type="FLOOR_ZONE",
+            )
         assert upd.state == TemporalState.NORMAL
 
     def test_distinct_falls_produce_distinct_events(self):
@@ -252,10 +253,10 @@ class TestBedSofaDisambiguation:
 class TestConfigurationInvariants:
     """Verifies that Phase 5 recovery defaults and Phase 6 detection logic are preserved."""
 
-    def test_phase5_recovery_confirmation_frames_default_is_one(self):
+    def test_phase32_recovery_confirmation_frames_default_is_five(self):
         cfg = TemporalTrackerConfig.from_yaml("configs/temporal_tracker_config.yaml")
-        assert cfg.upright_recovery_confirmation_frames == 1, (
-            "Phase 5 invariant violated: upright_recovery_confirmation_frames must remain 1"
+        assert cfg.upright_recovery_confirmation_frames == 5, (
+            "Phase 3.2 invariant violated: upright_recovery_confirmation_frames must be 5"
         )
 
     def test_phase6_foreshortened_lying_posture_preserved(self):
@@ -313,7 +314,7 @@ class TestFastApiEndpoints:
         assert "model_name" in data
         assert "hardware_device" in data
         assert "tracker_config" in data
-        assert data["tracker_config"]["upright_recovery_confirmation_frames"] == 1
+        assert data["tracker_config"]["upright_recovery_confirmation_frames"] == 5
 
     def test_get_samples_list(self, test_client):
         res = test_client.get("/api/samples")

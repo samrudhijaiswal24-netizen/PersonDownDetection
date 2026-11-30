@@ -34,9 +34,9 @@ class TemporalTrackerConfig:
     min_evidence_ratio: float = 0.65               # Minimum fraction of floor-lying frames in persistence window
     max_dropout_grace_seconds: float = 0.5         # Bounded dropout gap bridged by state memory (e.g. 15 frames)
     max_disappearance_seconds: float = 1.5         # Disappearance duration after which state transitions to UNKNOWN
-    reset_on_upright_posture: bool = True          # Instant reset to NORMAL when STANDING/SITTING is reliably detected
-    reset_on_safe_furniture: bool = True           # Instant reset to NORMAL when entering BED_SOFA_ZONE
-    upright_recovery_confirmation_frames: int = 1  # Consecutive upright frames required to confirm recovery (1 = baseline instant reset)
+    reset_on_upright_posture: bool = True          # Reset to NORMAL when STANDING/SITTING is reliably confirmed
+    reset_on_safe_furniture: bool = True           # Reset to NORMAL when entering BED_SOFA_ZONE
+    upright_recovery_confirmation_frames: int = 5  # Consecutive upright frames required to confirm recovery (5 frames = 0.167s hysteresis)
 
     @property
     def persistence_frames(self) -> int:
@@ -49,6 +49,19 @@ class TemporalTrackerConfig:
     @property
     def max_disappearance_frames(self) -> int:
         return max(1, int(round(self.fps * self.max_disappearance_seconds)))
+
+    def create_calibrated(self, fps: float) -> "TemporalTrackerConfig":
+        """Returns a new TemporalTrackerConfig calibrated to a specific video stream FPS."""
+        return TemporalTrackerConfig(
+            fps=float(fps),
+            persistence_seconds=self.persistence_seconds,
+            min_evidence_ratio=self.min_evidence_ratio,
+            max_dropout_grace_seconds=self.max_dropout_grace_seconds,
+            max_disappearance_seconds=self.max_disappearance_seconds,
+            reset_on_upright_posture=self.reset_on_upright_posture,
+            reset_on_safe_furniture=self.reset_on_safe_furniture,
+            upright_recovery_confirmation_frames=self.upright_recovery_confirmation_frames,
+        )
 
     @classmethod
     def from_yaml(cls, yaml_path: Union[str, Path]) -> "TemporalTrackerConfig":
@@ -73,7 +86,7 @@ class TemporalTrackerConfig:
             max_disappearance_seconds=float(mem.get("max_disappearance_seconds", 1.5)),
             reset_on_upright_posture=bool(rec.get("reset_on_upright_posture", True)),
             reset_on_safe_furniture=bool(rec.get("reset_on_safe_furniture", True)),
-            upright_recovery_confirmation_frames=int(rec.get("upright_recovery_confirmation_frames", 1)),
+            upright_recovery_confirmation_frames=int(rec.get("upright_recovery_confirmation_frames", 5)),
         )
 
 
@@ -100,8 +113,11 @@ class TemporalStateTracker:
         self.config = config or TemporalTrackerConfig()
         self.state = TemporalState.NORMAL
         self.consecutive_floor_frames = 0
+        self.elapsed_down_seconds = 0.0
         self.dropout_gap_frames = 0
+        self.dropout_seconds = 0.0
         self.upright_recovery_frames = 0
+        self.upright_recovery_seconds = 0.0
         self.total_candidate_events_triggered = 0
 
         # Rolling window storing binary indicators: 1 if FLOOR_LYING_CANDIDATE, 0 otherwise
@@ -111,8 +127,11 @@ class TemporalStateTracker:
         """Resets tracker to initial NORMAL state."""
         self.state = TemporalState.NORMAL
         self.consecutive_floor_frames = 0
+        self.elapsed_down_seconds = 0.0
         self.dropout_gap_frames = 0
+        self.dropout_seconds = 0.0
         self.upright_recovery_frames = 0
+        self.upright_recovery_seconds = 0.0
         self.evidence_window.clear()
 
     def update(
@@ -122,6 +141,7 @@ class TemporalStateTracker:
         posture: str,
         has_person: bool,
         zone_type: Optional[str] = None,
+        dt: Optional[float] = None,
     ) -> TemporalStateUpdate:
         """
         Updates state tracker with current frame detection and zone classification.
@@ -130,12 +150,16 @@ class TemporalStateTracker:
         1. Non-LYING upright posture (STANDING, SITTING) or BED_SOFA_LYING -> Confirms recovery after N frames (default 1).
         2. FLOOR_LYING_CANDIDATE -> Clears dropout counter, pushes evidence to rolling window.
            Promotes to PERSON_DOWN_CANDIDATE only when window evidence meets threshold.
-        3. Detector dropouts (NO_DETECTION) -> Bridged within grace window; downgraded if prolonged.
+        3. Detector dropouts (NO_DETECTION) & unverified non-human clutter -> Decoupled freeze-in-grace;
+           bridged within grace window; downgraded to UNKNOWN if prolonged, reset to NORMAL if extended.
         4. UNKNOWN_ZONE_LYING -> Does not advance floor down time.
         """
         prev_state = self.state
         is_new_candidate = False
         details: Dict[str, Any] = {}
+
+        # Resolve physical delta-time for this frame
+        current_dt = float(dt) if (dt is not None and dt > 0.0) else (1.0 / max(1.0, float(self.config.fps)))
 
         # Rule 1: Reliable recovery or safe furniture resting (with configurable confirmation hysteresis)
         is_upright = (self.config.reset_on_upright_posture and posture in ("STANDING", "SITTING"))
@@ -143,15 +167,19 @@ class TemporalStateTracker:
 
         if is_upright or is_safe_furniture:
             self.upright_recovery_frames += 1
+            self.upright_recovery_seconds += current_dt
             if self.upright_recovery_frames >= self.config.upright_recovery_confirmation_frames:
                 self.state = TemporalState.NORMAL
                 self.consecutive_floor_frames = 0
+                self.elapsed_down_seconds = 0.0
                 self.dropout_gap_frames = 0
+                self.dropout_seconds = 0.0
                 self.evidence_window.clear()
                 details["transition"] = "recovered_or_safe_furniture"
                 details["upright_confirmation_frames"] = self.upright_recovery_frames
             else:
                 self.dropout_gap_frames = 0
+                self.dropout_seconds = 0.0
                 self.evidence_window.append(0)
                 details["transition"] = "pending_upright_recovery"
                 details["upright_observed_frames"] = self.upright_recovery_frames
@@ -159,8 +187,12 @@ class TemporalStateTracker:
         # Rule 2: Active Floor Lying Evidence
         elif event_classification == "FLOOR_LYING_CANDIDATE":
             self.upright_recovery_frames = 0
+            self.upright_recovery_seconds = 0.0
             self.dropout_gap_frames = 0
+            self.dropout_seconds = 0.0
             self.consecutive_floor_frames += 1
+            if self.consecutive_floor_frames > 1:
+                self.elapsed_down_seconds += current_dt
             self.evidence_window.append(1)
 
             # Check persistence condition
@@ -170,11 +202,17 @@ class TemporalStateTracker:
 
             details["window_evidence_ratio"] = round(evidence_ratio, 2)
             details["consecutive_frames"] = self.consecutive_floor_frames
+            details["elapsed_down_seconds"] = round(self.elapsed_down_seconds, 2)
+
+            meets_persistence = (
+                self.elapsed_down_seconds >= (self.config.persistence_seconds - 1e-4)
+                and evidence_ratio >= self.config.min_evidence_ratio
+            )
 
             if self.state == TemporalState.PERSON_DOWN_CANDIDATE:
                 # Maintain active candidate status while floor-lying evidence continues
                 details["transition"] = "maintaining_candidate"
-            elif window_len >= self.config.persistence_frames and evidence_ratio >= self.config.min_evidence_ratio:
+            elif meets_persistence:
                 is_new_candidate = True
                 self.total_candidate_events_triggered += 1
                 self.state = TemporalState.PERSON_DOWN_CANDIDATE
@@ -183,25 +221,44 @@ class TemporalStateTracker:
                 self.state = TemporalState.POSSIBLE_PERSON_DOWN
                 details["transition"] = "accumulating_persistence"
 
-        # Rule 3: Detector Dropout Handling (Bounded State Memory)
-        elif not has_person or posture == "NO_DETECTION":
+        # Rule 3: Detector Dropout & Unverified Clutter Handling (Bounded State Memory)
+        elif (
+            not has_person
+            or posture in ("NO_DETECTION", "UNVERIFIED_DETECTION")
+            or event_classification in ("NO_DETECTION", "UNVERIFIED_ACTIVITY")
+        ):
             self.upright_recovery_frames = 0
+            self.upright_recovery_seconds = 0.0
             self.dropout_gap_frames += 1
-            self.evidence_window.append(0)
+            self.dropout_seconds += current_dt
+            # Freeze observed floor timer: do NOT advance consecutive_floor_frames or elapsed_down_seconds
+            # During dropouts and unverified clutter, do NOT append to evidence_window
             details["dropout_gap_frames"] = self.dropout_gap_frames
+            details["dropout_seconds"] = round(self.dropout_seconds, 3)
+
+            is_in_grace = (
+                self.dropout_gap_frames <= self.config.grace_frames
+                or self.dropout_seconds <= self.config.max_dropout_grace_seconds + 1e-4
+            )
+            is_in_disappearance = (
+                self.dropout_gap_frames <= self.config.max_disappearance_frames
+                or self.dropout_seconds <= self.config.max_disappearance_seconds + 1e-4
+            )
 
             if self.state in (TemporalState.POSSIBLE_PERSON_DOWN, TemporalState.PERSON_DOWN_CANDIDATE, TemporalState.UNKNOWN):
-                if self.dropout_gap_frames <= self.config.grace_frames:
+                if is_in_grace:
                     # Bounded state memory: hold state during brief dropout grace period
                     details["state_memory"] = "holding_within_grace"
-                elif self.dropout_gap_frames <= self.config.max_disappearance_frames:
-                    # Prolonged gap: downgrade to UNKNOWN (do NOT assert person remains down)
+                elif is_in_disappearance:
+                    # Prolonged gap: downgrade to UNKNOWN (deactivate active candidate alert; do NOT assert person remains down)
                     self.state = TemporalState.UNKNOWN
                     details["state_memory"] = "downgraded_to_unknown"
                 else:
                     # Extended absence: reset to NORMAL (person has left field of view or scenario ended)
                     self.state = TemporalState.NORMAL
                     self.consecutive_floor_frames = 0
+                    self.elapsed_down_seconds = 0.0
+                    self.evidence_window.clear()
                     details["state_memory"] = "reset_after_extended_absence"
             else:
                 self.state = TemporalState.NORMAL
@@ -209,7 +266,9 @@ class TemporalStateTracker:
         # Rule 4: Ambiguous / Unknown Zone Lying (Insufficient Evidence)
         elif event_classification == "UNKNOWN_ZONE_LYING" or zone_type == "UNKNOWN_ZONE":
             self.upright_recovery_frames = 0
+            self.upright_recovery_seconds = 0.0
             self.dropout_gap_frames = 0
+            self.dropout_seconds = 0.0
             self.evidence_window.append(0)
             self.state = TemporalState.UNKNOWN
             details["transition"] = "unknown_zone_insufficient_evidence"
@@ -217,11 +276,14 @@ class TemporalStateTracker:
         # Rule 5: Outside Configured Zones or Unclassified Posture
         else:
             self.upright_recovery_frames = 0
+            self.upright_recovery_seconds = 0.0
             self.dropout_gap_frames = 0
+            self.dropout_seconds = 0.0
             self.evidence_window.append(0)
             if self.state in (TemporalState.POSSIBLE_PERSON_DOWN, TemporalState.PERSON_DOWN_CANDIDATE):
                 self.consecutive_floor_frames = max(0, self.consecutive_floor_frames - 1)
-                if self.consecutive_floor_frames == 0:
+                self.elapsed_down_seconds = max(0.0, self.elapsed_down_seconds - current_dt)
+                if self.consecutive_floor_frames == 0 or self.elapsed_down_seconds <= 1e-4:
                     self.state = TemporalState.NORMAL
             elif self.state == TemporalState.UNKNOWN:
                 pass
@@ -229,7 +291,7 @@ class TemporalStateTracker:
                 self.state = TemporalState.NORMAL
             details["transition"] = "unclassified_or_other"
 
-        elapsed_sec = self.consecutive_floor_frames / self.config.fps
+        elapsed_sec = self.elapsed_down_seconds
 
         return TemporalStateUpdate(
             frame_idx=frame_idx,

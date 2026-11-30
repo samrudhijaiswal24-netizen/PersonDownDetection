@@ -35,6 +35,7 @@ class ZoneEventClassification(str, Enum):
     BED_SOFA_LYING = "BED_SOFA_LYING"                # Posture is LYING and inside BED/SOFA_ZONE (Safe resting)
     FLOOR_LYING_CANDIDATE = "FLOOR_LYING_CANDIDATE"  # Posture is LYING and inside FLOOR_ZONE (Collapse candidate)
     UNKNOWN_ZONE_LYING = "UNKNOWN_ZONE_LYING"        # Posture is LYING but outside configured zones or ambiguous
+    UNVERIFIED_ACTIVITY = "UNVERIFIED_ACTIVITY"      # Posture is UNVERIFIED_DETECTION (Neutral, non-upright clutter)
 
 
 class ReferencePointSource(str, Enum):
@@ -315,9 +316,13 @@ class ZoneManager:
                 zone_type=ZoneType.OUTSIDE_ZONE,
                 zone_name=None,
                 event_classification=(
-                    ZoneEventClassification.NORMAL_ACTIVITY
-                    if posture != "LYING"
-                    else ZoneEventClassification.UNKNOWN_ZONE_LYING
+                    ZoneEventClassification.UNVERIFIED_ACTIVITY
+                    if posture == "UNVERIFIED_DETECTION"
+                    else (
+                        ZoneEventClassification.NORMAL_ACTIVITY
+                        if posture != "LYING"
+                        else ZoneEventClassification.UNKNOWN_ZONE_LYING
+                    )
                 ),
                 reference_point=ref_pt,
                 camera_id=camera_id,
@@ -334,9 +339,13 @@ class ZoneManager:
                 zone_type=ZoneType.OUTSIDE_ZONE,
                 zone_name=None,
                 event_classification=(
-                    ZoneEventClassification.NORMAL_ACTIVITY
-                    if posture != "LYING"
-                    else ZoneEventClassification.UNKNOWN_ZONE_LYING
+                    ZoneEventClassification.UNVERIFIED_ACTIVITY
+                    if posture == "UNVERIFIED_DETECTION"
+                    else (
+                        ZoneEventClassification.NORMAL_ACTIVITY
+                        if posture != "LYING"
+                        else ZoneEventClassification.UNKNOWN_ZONE_LYING
+                    )
                 ),
                 reference_point=ref_pt,
                 camera_id=camera_id,
@@ -350,9 +359,13 @@ class ZoneManager:
                 zone_type=ZoneType.OUTSIDE_ZONE,
                 zone_name=None,
                 event_classification=(
-                    ZoneEventClassification.NORMAL_ACTIVITY
-                    if posture != "LYING"
-                    else ZoneEventClassification.UNKNOWN_ZONE_LYING
+                    ZoneEventClassification.UNVERIFIED_ACTIVITY
+                    if posture == "UNVERIFIED_DETECTION"
+                    else (
+                        ZoneEventClassification.NORMAL_ACTIVITY
+                        if posture != "LYING"
+                        else ZoneEventClassification.UNKNOWN_ZONE_LYING
+                    )
                 ),
                 reference_point=ref_pt,
                 camera_id=camera_id,
@@ -471,7 +484,9 @@ class ZoneManager:
         # Case 2: Exactly one matching zone
         if len(matched_zones) >= 1:
             matched = matched_zones[0]
-            if posture != "LYING":
+            if posture == "UNVERIFIED_DETECTION":
+                event_cls = ZoneEventClassification.UNVERIFIED_ACTIVITY
+            elif posture != "LYING":
                 event_cls = ZoneEventClassification.NORMAL_ACTIVITY
             elif matched.zone_type == ZoneType.BED_SOFA_ZONE:
                 event_cls = ZoneEventClassification.BED_SOFA_LYING
@@ -500,9 +515,13 @@ class ZoneManager:
             zone_type=ZoneType.OUTSIDE_ZONE,
             zone_name=None,
             event_classification=(
-                ZoneEventClassification.NORMAL_ACTIVITY
-                if posture != "LYING"
-                else ZoneEventClassification.UNKNOWN_ZONE_LYING
+                ZoneEventClassification.UNVERIFIED_ACTIVITY
+                if posture == "UNVERIFIED_DETECTION"
+                else (
+                    ZoneEventClassification.NORMAL_ACTIVITY
+                    if posture != "LYING"
+                    else ZoneEventClassification.UNKNOWN_ZONE_LYING
+                )
             ),
             reference_point=ref_pt,
             camera_id=camera_id,

@@ -9,6 +9,7 @@ from src.core.posture_classifier import (
     PostureSmoother,
     PostureType,
 )
+from src.core.person_tracker import TrackedPerson, MultiPersonTracker, TrackStatus
 
 __all__ = [
     "PersonDetection",
@@ -17,4 +18,7 @@ __all__ = [
     "PostureResult",
     "PostureSmoother",
     "PostureType",
+    "TrackedPerson",
+    "MultiPersonTracker",
+    "TrackStatus",
 ]

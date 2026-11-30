@@ -75,3 +75,11 @@ ehthumbs.db
 Desktop.ini
 $RECYCLE.BIN/
 .DS_Store
+
+# Uploaded videos and generated data
+data/uploads/
+
+
+# Uploaded videos and generated data
+data/uploads/
+

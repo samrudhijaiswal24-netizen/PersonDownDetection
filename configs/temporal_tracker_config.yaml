@@ -18,6 +18,6 @@ state_memory:
   max_disappearance_seconds: 1.5     # Beyond this gap, state transitions to UNKNOWN rather than asserting person is down
 
 recovery:
-  reset_on_upright_posture: true     # Immediate reset to NORMAL if STANDING or SITTING is reliably observed
-  reset_on_safe_furniture: true      # Immediate reset to NORMAL if person enters BED_SOFA_ZONE
-  upright_recovery_confirmation_frames: 1  # Consecutive upright frames to confirm recovery (1 = baseline instant reset)
+  reset_on_upright_posture: true     # Reset to NORMAL if STANDING or SITTING is reliably observed
+  reset_on_safe_furniture: true      # Reset to NORMAL if person enters BED_SOFA_ZONE
+  upright_recovery_confirmation_frames: 5  # Consecutive upright frames to confirm recovery (5 frames = 0.167s hysteresis)

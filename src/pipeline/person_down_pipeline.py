@@ -38,6 +38,13 @@ from src.core.temporal_tracker import (
     TemporalState,
     TemporalStateUpdate,
 )
+from src.core.person_tracker import (
+    MultiPersonTracker,
+    TrackedPerson,
+    TrackStatus,
+    resolve_stream_timebase,
+    select_primary_subject,
+)
 from src.pipeline.video_annotator import VideoAnnotator
 from src.pipeline.zone_visualizer import (
     ZoneVisualizer,
@@ -60,6 +67,7 @@ RESEARCH_PROTOTYPE_DISCLAIMER = (
 class DetectedCandidateEvent:
     """Represents a discrete candidate event detected by the pipeline."""
     event_id: int
+    track_id: int
     start_frame: int
     trigger_frame: int
     end_frame: int
@@ -72,10 +80,35 @@ class DetectedCandidateEvent:
     zone_name: Optional[str]
     peak_posture: str
     peak_confidence: float
+    temporal_state: str = "PERSON_DOWN_CANDIDATE"
+    reason: str = "verified_floor_lying_persistence"
+
+    @property
+    def timestamp(self) -> float:
+        return self.trigger_time_seconds
+
+    @property
+    def zone(self) -> str:
+        return self.zone_name or "FLOOR"
+
+    @property
+    def posture(self) -> str:
+        return self.peak_posture
+
+    @property
+    def confidence(self) -> float:
+        return self.peak_confidence
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "event_id": self.event_id,
+            "track_id": self.track_id,
+            "timestamp": round(self.trigger_time_seconds, 2),
+            "zone": self.zone_name or "FLOOR",
+            "posture": self.peak_posture,
+            "temporal_state": self.temporal_state,
+            "confidence": round(self.peak_confidence, 4),
+            "reason": self.reason,
             "start_frame": self.start_frame,
             "trigger_frame": self.trigger_frame,
             "end_frame": self.end_frame,
@@ -103,17 +136,31 @@ class PersonDownPipeline:
         zones_config_path: Union[str, Path] = "configs/zones_config.yaml",
         tracker_config_path: Union[str, Path] = "configs/temporal_tracker_config.yaml",
         device: Optional[str] = None,
-        conf_threshold: float = 0.5,
+        conf_threshold: float = 0.12,
         iou_threshold: float = 0.45,
         enable_smoothing: bool = True,
         smoothing_window: int = 5,
+        high_conf_thresh: float = 0.35,
+        low_conf_thresh: float = 0.12,
+        tentative_promotion_frames: int = 5,
+        tentative_promotion_seconds: float = 0.25,
+        max_lost_seconds: float = 2.0,
     ):
         """
-        Initializes pipeline components.
+        Initializes pipeline components with multi-person tracking support.
         """
         self.model_path = Path(model_path)
         self.zones_config_path = Path(zones_config_path)
         self.tracker_config_path = Path(tracker_config_path)
+
+        self.conf_threshold = conf_threshold
+        self.high_conf_thresh = high_conf_thresh
+        self.low_conf_thresh = low_conf_thresh
+        self.tentative_promotion_frames = tentative_promotion_frames
+        self.tentative_promotion_seconds = tentative_promotion_seconds
+        self.max_lost_seconds = max_lost_seconds
+        self.enable_smoothing = enable_smoothing
+        self.smoothing_window = smoothing_window
 
         # 1. Initialize Detector
         if not self.model_path.exists():
@@ -126,10 +173,10 @@ class PersonDownPipeline:
             iou_threshold=iou_threshold,
         )
 
-        # 2. Initialize Posture Classifier & Smoother (with Phase 6 logic)
+        # 2. Initialize Posture Classifier
         self.posture_classifier = PostureClassifier()
-        self.enable_smoothing = enable_smoothing
-        self.smoother = PostureSmoother(window_size=smoothing_window) if enable_smoothing else None
+        # Per-track smoothers are instantiated on each TrackedPerson to prevent cross-job race conditions
+        self.smoother = None
 
         # 3. Initialize Spatial Zone Manager
         if not self.zones_config_path.exists():
@@ -208,11 +255,16 @@ class PersonDownPipeline:
         """
         Resolves the appropriate camera zone configuration ID based on user selection or filename hint.
         """
+        name = Path(input_path).stem.lower()
         if user_camera_id and user_camera_id.lower() != "auto":
+            # Safety auto-correction: if video is chute09 and user_camera_id was set to generic "cam1",
+            # auto-correct to the validated camera profile "cam1_chute09"
+            if "chute09" in name and user_camera_id == "cam1":
+                logger.info(f"Auto-correcting camera_id 'cam1' to calibrated profile 'cam1_chute09' for {name}")
+                return "cam1_chute09"
             if user_camera_id in self.zone_manager.camera_configs:
                 return user_camera_id
 
-        name = Path(input_path).stem.lower()
         if "cam2" in name:
             return "cam2"
         elif "chute09" in name:
@@ -345,6 +397,7 @@ class PersonDownPipeline:
         output_video_path: Optional[Union[str, Path]] = None,
         camera_id: str = "auto",
         max_frames: Optional[int] = None,
+        dataset_profile: Optional[str] = None,
         progress_callback: Optional[Callable[[int, int, float, str, int, float], None]] = None,
         frame_callback: Optional[Callable[[int, np.ndarray, Dict[str, Any]], None]] = None,
         cancel_check: Optional[Callable[[], bool]] = None,
@@ -357,6 +410,7 @@ class PersonDownPipeline:
             output_video_path: Destination path for annotated MP4 video.
             camera_id: Camera zone config key ('cam1', 'cam2', or 'auto').
             max_frames: Optional cap on frames to process.
+            dataset_profile: Dataset profile identifier (e.g. 'MCFD' for 120-to-30 FPS anomaly normalization).
             progress_callback: Callback(current_frame, total_frames, fps, current_state, event_count, percent_complete).
             frame_callback: Callback(frame_idx, frame_bgr, telemetry_dict) for live display.
             cancel_check: Function returning True if execution should abort early.
@@ -381,28 +435,42 @@ class PersonDownPipeline:
             output_path = Path(output_video_path)
             output_path.parent.mkdir(parents=True, exist_ok=True)
 
-        # 3. Initialize Fresh Temporal Tracker & Smoother for this video
-        tracker = TemporalStateTracker(self.tracker_config)
-        if self.smoother is not None:
-            self.smoother.reset()
-
+        # 3. Resolve Stream Timebase with strict precedence & anomaly handling
         cap = cv2.VideoCapture(str(input_path.resolve()))
         width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
         total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
         container_fps = cap.get(cv2.CAP_PROP_FPS)
-        nominal_fps = self.tracker_config.fps
-        # MCFD files have 120.0 in AVI header; real-world capture rate is 30.0 FPS
-        video_fps = nominal_fps if (container_fps > 60.0 or container_fps <= 0 or np.isnan(container_fps)) else float(container_fps)
+
+        # Container FPS is passed strictly as container_fps, never as metadata_fps
+        video_fps = resolve_stream_timebase(
+            video_path=input_path,
+            container_fps=container_fps,
+            metadata_fps=None,
+            dataset_profile=dataset_profile,
+        )
+        dt = 1.0 / max(1.0, video_fps)
         frames_to_process = total_frames if (max_frames is None or max_frames <= 0) else min(total_frames, max_frames)
 
-        # 4. Initialize Video Writer with Codec Fallbacks (H.264 / avc1 preferred for HTML5 browser playback)
+        # 4. Initialize Fresh Local MultiPersonTracker for this video session
+        tracker = MultiPersonTracker(
+            tracker_config=self.tracker_config,
+            high_conf_thresh=self.high_conf_thresh,
+            low_conf_thresh=self.low_conf_thresh,
+            tentative_promotion_frames=self.tentative_promotion_frames,
+            tentative_promotion_seconds=self.tentative_promotion_seconds,
+            max_lost_seconds=self.max_lost_seconds,
+            effective_fps=video_fps,
+            smoothing_window=self.smoothing_window,
+        )
+
+        # 5. Initialize Video Writer with Codec Fallbacks (H.264 / avc1 preferred for HTML5 browser playback)
         writer = self._init_video_writer(output_path, video_fps, width, height)
         if not writer or not writer.isOpened():
             cap.release()
             raise RuntimeError(f"Failed to create video writer at: {output_path.resolve()}")
 
-        # 5. Get Camera Zone Polygons for Overlay (scaled to match frame dimensions)
+        # 6. Get Camera Zone Polygons for Overlay (scaled to match frame dimensions)
         cam_zones = self.zone_manager.get_scaled_zones(cam_cfg_id, (width, height))
 
         # Processing Metrics Accumulators
@@ -420,15 +488,15 @@ class PersonDownPipeline:
             ZoneType.OUTSIDE_ZONE.value: 0,
         }
 
-        # Event History Tracking
+        # Multi-Person Event History Tracking (Keyed by Track ID)
         detected_events: List[DetectedCandidateEvent] = []
-        active_event: Optional[DetectedCandidateEvent] = None
+        active_events: Dict[int, DetectedCandidateEvent] = {}
         current_state = TemporalState.NORMAL
         start_time = time.perf_counter()
         rolling_fps = video_fps
 
         logger.info(
-            f"Starting Phase 7 processing: '{input_path.name}' ({frames_to_process} frames) "
+            f"Starting Phase 2 processing: '{input_path.name}' ({frames_to_process} frames @ {video_fps:.1f} FPS) "
             f"using camera config '{cam_cfg_id}' on {self.detector.get_device_info()}"
         )
 
@@ -444,124 +512,160 @@ class PersonDownPipeline:
 
                 frame_start = time.perf_counter()
 
-                # A. YOLO11-Pose Detection
-                persons = self.detector.detect(frame)
-                num_persons = len(persons)
+                # A. YOLO11-Pose Detection (captures proposals down to conf_threshold=0.12)
+                raw_detections = self.detector.detect(frame)
 
-                if num_persons == 0:
-                    has_person = False
-                    posture_label = "NO_DETECTION"
-                    posture_conf = 0.0
-                    zone_type = ZoneType.OUTSIDE_ZONE.value
-                    zone_name = None
-                    event_classification = "NO_DETECTION"
-                    if self.smoother is not None:
-                        self.smoother.reset()
-                    primary_zone_res = None
-                else:
-                    has_person = True
-                    frames_with_person += 1
-                    # Primary subject selection
-                    best_person = max(persons, key=lambda p: p.confidence)
-
-                    # B. Posture Classification & Smoothing (Phase 6 enhancements)
-                    p_res = self.posture_classifier.classify(best_person.keypoints, best_person.box)
-                    if self.smoother is not None:
-                        p_res = self.smoother.update(p_res)
-                    posture_label = p_res.label
-                    posture_conf = float(p_res.confidence)
-                    best_person.posture = posture_label
-                    best_person.posture_confidence = posture_conf
-
-                    posture_counts[posture_label] = posture_counts.get(posture_label, 0) + 1
-
-                    # C. Spatial Zone Classification (with resolution-aware scaling)
-                    z_res = self.zone_manager.classify_zone(
-                        camera_id=cam_cfg_id,
-                        posture=posture_label,
-                        keypoints=best_person.keypoints,
-                        box=best_person.box,
-                        frame_dimensions=(width, height),
-                    )
-                    zone_type = z_res.zone_type.value
-                    zone_name = z_res.zone_name
-                    event_classification = z_res.event_classification.value
-                    zone_counts[zone_type] = zone_counts.get(zone_type, 0) + 1
-                    primary_zone_res = z_res
-
-                # D. Temporal State Tracker Update
-                t_upd = tracker.update(
+                # B. Multi-Person Tracking Association & Lifecycle
+                active_tracks = tracker.update(
+                    detections=raw_detections,
                     frame_idx=processed_frames,
-                    event_classification=event_classification,
-                    posture=posture_label,
-                    has_person=has_person,
-                    zone_type=zone_type,
+                    frame_shape=(height, width),
+                    dt=dt,
+                    zone_manager=self.zone_manager,
+                    camera_id=cam_cfg_id,
                 )
-                current_state = t_upd.state
 
-                # E. Discrete Event Management (Duplicate Prevention)
-                is_candidate = (current_state == TemporalState.PERSON_DOWN_CANDIDATE)
+                num_tracks = len(active_tracks)
+                has_person = num_tracks > 0
+                if has_person:
+                    frames_with_person += 1
 
-                if t_upd.is_new_candidate_event:
-                    # New distinct candidate event triggered
-                    ev_id = len(detected_events) + 1
-                    start_f = max(0, processed_frames - t_upd.accumulated_floor_frames + 1)
-                    active_event = DetectedCandidateEvent(
-                        event_id=ev_id,
-                        start_frame=start_f,
-                        trigger_frame=processed_frames,
-                        end_frame=processed_frames,
-                        start_time_seconds=start_f / max(1.0, video_fps),
-                        trigger_time_seconds=processed_frames / max(1.0, video_fps),
-                        end_time_seconds=processed_frames / max(1.0, video_fps),
-                        duration_seconds=round(t_upd.elapsed_down_seconds, 2),
-                        duration_frames=1,
-                        status="ACTIVE",
-                        zone_name=zone_name,
-                        peak_posture=posture_label,
-                        peak_confidence=posture_conf,
-                    )
-                    detected_events.append(active_event)
-                    logger.warning(
-                        f"ALERT TRIGGERED: Event #{ev_id} at frame {processed_frames} "
-                        f"({active_event.trigger_time_seconds:.2f}s) in zone '{zone_name}'"
-                    )
+                # C. Independent Per-Track Posture, Smoothing, Zone, and Temporal Update
+                for trk in active_tracks:
+                    if trk.is_matched_this_frame:
+                        # 1. Posture Classification & Per-Track Smoothing
+                        p_res = self.posture_classifier.classify(
+                            keypoints=trk.keypoints,
+                            box=trk.box,
+                            detection_confidence=trk.confidence,
+                        )
+                        if self.enable_smoothing:
+                            p_res = trk.posture_smoother.update(p_res)
+                        trk.posture = p_res.label
+                        trk.posture_confidence = float(p_res.confidence)
+                        posture_counts[trk.posture] = posture_counts.get(trk.posture, 0) + 1
 
-                elif active_event is not None and is_candidate:
-                    # Continue existing active candidate event
-                    active_event.end_frame = processed_frames
-                    active_event.end_time_seconds = processed_frames / max(1.0, video_fps)
-                    active_event.duration_frames = active_event.end_frame - active_event.start_frame + 1
-                    active_event.duration_seconds = active_event.duration_frames / max(1.0, video_fps)
-                    if posture_conf > active_event.peak_confidence:
-                        active_event.peak_confidence = posture_conf
+                        # 2. Spatial Zone Classification
+                        z_res = self.zone_manager.classify_zone(
+                            camera_id=cam_cfg_id,
+                            posture=trk.posture,
+                            keypoints=trk.keypoints,
+                            box=trk.box,
+                            frame_dimensions=(width, height),
+                        )
+                        trk.zone_type = z_res.zone_type.value
+                        trk.zone_name = z_res.zone_name
+                        trk.event_classification = z_res.event_classification.value
+                        zone_counts[trk.zone_type] = zone_counts.get(trk.zone_type, 0) + 1
 
-                elif active_event is not None and not is_candidate:
-                    # Event resolved (recovered to upright, safe furniture, or reset)
-                    active_event.status = "RESOLVED"
-                    logger.info(
-                        f"Event #{active_event.event_id} resolved at frame {processed_frames}. "
-                        f"Total duration: {active_event.duration_seconds:.2f}s"
-                    )
-                    active_event = None
+                        # 3. Temporal State Tracker Update
+                        t_upd = trk.temporal_tracker.update(
+                            frame_idx=processed_frames,
+                            event_classification=trk.event_classification,
+                            posture=trk.posture,
+                            has_person=True,
+                            zone_type=trk.zone_type,
+                            dt=dt,
+                        )
+                        trk.temporal_state = t_upd.state
+                        trk.elapsed_down_seconds = t_upd.elapsed_down_seconds
 
-                # F. Visual Annotation
+                        # 4. Discrete Candidate Event Management per Track (Confirmed tracks only)
+                        if trk.is_confirmed and t_upd.is_new_candidate_event:
+                            ev_id = len(detected_events) + 1
+                            start_f = max(0, processed_frames - t_upd.accumulated_floor_frames + 1)
+                            ev = DetectedCandidateEvent(
+                                event_id=ev_id,
+                                track_id=trk.track_id,
+                                start_frame=start_f,
+                                trigger_frame=processed_frames,
+                                end_frame=processed_frames,
+                                start_time_seconds=start_f / max(1.0, video_fps),
+                                trigger_time_seconds=processed_frames / max(1.0, video_fps),
+                                end_time_seconds=processed_frames / max(1.0, video_fps),
+                                duration_seconds=round(t_upd.elapsed_down_seconds, 2),
+                                duration_frames=1,
+                                status="ACTIVE",
+                                zone_name=trk.zone_name,
+                                peak_posture=trk.posture,
+                                peak_confidence=trk.posture_confidence,
+                                temporal_state="PERSON_DOWN_CANDIDATE",
+                                reason="verified_floor_lying_persistence",
+                            )
+                            active_events[trk.track_id] = ev
+                            detected_events.append(ev)
+                            logger.warning(
+                                f"ALERT TRIGGERED: Event #{ev_id} for Track #{trk.track_id} at frame {processed_frames} "
+                                f"({ev.trigger_time_seconds:.2f}s) in zone '{trk.zone_name}'"
+                            )
+
+                        elif trk.track_id in active_events:
+                            ev = active_events[trk.track_id]
+                            if trk.is_active_candidate:
+                                ev.end_frame = processed_frames
+                                ev.end_time_seconds = processed_frames / max(1.0, video_fps)
+                                ev.duration_frames = ev.end_frame - ev.start_frame + 1
+                                ev.duration_seconds = ev.duration_frames / max(1.0, video_fps)
+                                if trk.posture_confidence > ev.peak_confidence:
+                                    ev.peak_confidence = trk.posture_confidence
+                            else:
+                                ev.status = "RESOLVED"
+                                logger.info(
+                                    f"Event #{ev.event_id} (Track #{trk.track_id}) resolved at frame {processed_frames}. "
+                                    f"Total duration: {ev.duration_seconds:.2f}s"
+                                )
+                                del active_events[trk.track_id]
+                    else:
+                        # Coasting / missing track: temporal tracker was updated with has_person=False in tracker.update
+                        if trk.track_id in active_events and not trk.is_active_candidate:
+                            ev = active_events[trk.track_id]
+                            ev.status = "RESOLVED"
+                            del active_events[trk.track_id]
+
+                # Resolve events for tracks that got deleted this frame
+                active_ids = {t.track_id for t in active_tracks}
+                for lost_id in list(active_events.keys()):
+                    if lost_id not in active_ids:
+                        ev = active_events[lost_id]
+                        ev.status = "RESOLVED"
+                        del active_events[lost_id]
+
+                # D. Hazard-Based Primary Subject Selection for HUD and Telemetry
+                primary_track = select_primary_subject(active_tracks)
+                if primary_track is not None:
+                    current_state = primary_track.temporal_state
+                    primary_posture = primary_track.posture
+                    primary_conf = primary_track.posture_confidence
+                    primary_zone_type = primary_track.zone_type
+                    primary_zone_name = primary_track.zone_name
+                    primary_elapsed = primary_track.elapsed_down_seconds
+                else:
+                    current_state = TemporalState.NORMAL
+                    primary_posture = "NO_DETECTION"
+                    primary_conf = 0.0
+                    primary_zone_type = ZoneType.OUTSIDE_ZONE.value
+                    primary_zone_name = None
+                    primary_elapsed = 0.0
+
+                # E. Visual Annotation
                 annotated = frame.copy()
 
                 # 1. Semi-transparent Zone Polygons
                 if cam_zones:
                     annotated = self.zone_visualizer.draw_zones(annotated, cam_zones, draw_labels=True)
 
-                # 2. Person Skeletons, BBoxes, Reference Points
-                if has_person and num_persons > 0:
-                    for p_idx, person in enumerate(persons):
-                        self.annotator.draw_bounding_box(annotated, person, p_idx)
-                        self.annotator.draw_skeleton(annotated, person.keypoints)
-
-                    if primary_zone_res is not None:
-                        annotated = self.zone_visualizer.draw_reference_point(annotated, primary_zone_res)
+                # 2. Draw Skeletons and Bounding Boxes with Track IDs and Risk States
+                for trk in active_tracks:
+                    self.annotator.draw_skeleton(annotated, trk.keypoints)
+                    self.annotator.draw_bounding_box(
+                        annotated,
+                        detection=trk,
+                        track_id=trk.track_id,
+                        risk_state=trk.temporal_state.value,
+                    )
 
                 # 3. Telemetry HUD Overlay
+                is_any_candidate_active = any(t.is_active_candidate for t in active_tracks)
                 annotated = self.draw_pipeline_hud(
                     frame=annotated,
                     frame_idx=processed_frames,
@@ -569,11 +673,11 @@ class PersonDownPipeline:
                     fps=rolling_fps,
                     camera_id=cam_cfg_id,
                     temporal_state=current_state,
-                    posture_label=posture_label,
-                    zone_name=zone_name,
+                    posture_label=primary_posture,
+                    zone_name=primary_zone_name,
                     has_person=has_person,
-                    elapsed_down_sec=t_upd.elapsed_down_seconds,
-                    active_candidate_event=(active_event is not None and active_event.status == "ACTIVE"),
+                    elapsed_down_sec=primary_elapsed,
+                    active_candidate_event=is_any_candidate_active,
                 )
 
                 # 4. Write Frame
@@ -587,20 +691,36 @@ class PersonDownPipeline:
 
                 processed_frames += 1
 
+                # Multi-person active tracks summary
+                active_tracks_summary = [
+                    {
+                        "track_id": t.track_id,
+                        "status": t.status.value,
+                        "posture": t.posture,
+                        "zone": t.zone_name,
+                        "temporal_state": t.temporal_state.value,
+                        "elapsed_down_seconds": round(t.elapsed_down_seconds, 2),
+                        "confidence": round(t.confidence, 4),
+                    }
+                    for t in active_tracks
+                ]
+
                 # Telemetry dictionary for callbacks
                 telemetry = {
                     "frame": processed_frames,
                     "total_frames": frames_to_process,
                     "fps": round(rolling_fps, 1),
                     "temporal_state": current_state.value,
-                    "posture": posture_label,
-                    "posture_confidence": round(posture_conf, 4),
-                    "zone_type": zone_type,
-                    "zone_name": zone_name,
+                    "posture": primary_posture,
+                    "posture_confidence": round(primary_conf, 4),
+                    "zone_type": primary_zone_type,
+                    "zone_name": primary_zone_name,
                     "has_person": has_person,
-                    "elapsed_down_seconds": round(t_upd.elapsed_down_seconds, 2),
+                    "elapsed_down_seconds": round(primary_elapsed, 2),
                     "active_events_count": len(detected_events),
-                    "is_active_candidate": (active_event is not None),
+                    "is_active_candidate": is_any_candidate_active,
+                    "total_active_tracks": num_tracks,
+                    "active_tracks": active_tracks_summary,
                 }
 
                 if progress_callback:
@@ -621,15 +741,15 @@ class PersonDownPipeline:
             cap.release()
             writer.release()
 
-        # Wrap up any active candidate event at end of video
-        if active_event is not None:
-            active_event.status = "RESOLVED"
-            active_event = None
+        # Wrap up any active candidate events at end of video
+        for ev in active_events.values():
+            ev.status = "RESOLVED"
+        active_events.clear()
 
         elapsed_total = max(0.001, time.perf_counter() - start_time)
         overall_avg_fps = round(processed_frames / elapsed_total, 2)
 
-        # 6. Verify and Package Output Report
+        # 7. Verify and Package Output Report
         if not output_path.exists() or output_path.stat().st_size == 0:
             raise RuntimeError(f"Annotated output video is missing or corrupt at: {output_path.resolve()}")
 
@@ -675,6 +795,7 @@ class PersonDownPipeline:
                 "posture_distribution": posture_dist,
                 "zone_counts": zone_counts,
                 "zone_distribution": zone_dist,
+                "total_unique_tracks": tracker.next_track_id - 1,
             },
             "temporal_summary": {
                 "final_state": current_state.value,

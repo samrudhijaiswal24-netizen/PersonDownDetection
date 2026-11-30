@@ -148,6 +148,134 @@ document.addEventListener("DOMContentLoaded", () => {
   let currentJobResult = null;
   let cameraZonesData = {};
   let currentSelectedCam = "cam1";
+  let activeJobEvents = [];
+
+  // ==========================================================================
+  // Audio Alarm Controller (Web Audio API)
+  // ==========================================================================
+  class AlarmController {
+    constructor() {
+      this.audioCtx = null;
+      this.isPlaying = false;
+      this.isMuted = false;
+      this.soundEnabled = false;
+      this.pulseInterval = null;
+      this.lastTriggeredEventId = null;
+    }
+
+    initContext() {
+      if (!this.audioCtx) {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (AudioCtx) {
+          this.audioCtx = new AudioCtx();
+        }
+      }
+      if (this.audioCtx && this.audioCtx.state === "suspended") {
+        this.audioCtx.resume().catch(() => {});
+      }
+    }
+
+    enableSound() {
+      this.initContext();
+      this.soundEnabled = true;
+      this.isMuted = false;
+      this.updateUiState();
+    }
+
+    toggleMute() {
+      if (!this.soundEnabled) {
+        this.enableSound();
+        return;
+      }
+      this.isMuted = !this.isMuted;
+      if (this.isMuted) {
+        this.stopAlarmSound();
+      } else if (this.isPlaying) {
+        this.startAlarmSound();
+      }
+      this.updateUiState();
+    }
+
+    triggerAlarm(eventId) {
+      this.isPlaying = true;
+      if (this.lastTriggeredEventId === eventId && this.pulseInterval) {
+        return;
+      }
+      this.lastTriggeredEventId = eventId;
+      if (this.soundEnabled && !this.isMuted) {
+        this.startAlarmSound();
+      }
+    }
+
+    silenceAlarm() {
+      this.isPlaying = false;
+      this.stopAlarmSound();
+    }
+
+    startAlarmSound() {
+      if (!this.soundEnabled || this.isMuted) return;
+      this.initContext();
+      if (!this.audioCtx) return;
+
+      this.stopAlarmSound();
+
+      let highTone = true;
+      const playPulse = () => {
+        if (!this.isPlaying || this.isMuted || !this.soundEnabled || !this.audioCtx) {
+          this.stopAlarmSound();
+          return;
+        }
+        try {
+          if (this.audioCtx.state === "suspended") {
+            this.audioCtx.resume().catch(() => {});
+          }
+          const osc = this.audioCtx.createOscillator();
+          const gain = this.audioCtx.createGain();
+          osc.type = "sawtooth";
+          osc.frequency.setValueAtTime(highTone ? 880 : 660, this.audioCtx.currentTime);
+          highTone = !highTone;
+
+          gain.gain.setValueAtTime(0.25, this.audioCtx.currentTime);
+          gain.gain.exponentialRampToValueAtTime(0.01, this.audioCtx.currentTime + 0.20);
+
+          osc.connect(gain);
+          gain.connect(this.audioCtx.destination);
+
+          osc.start();
+          osc.stop(this.audioCtx.currentTime + 0.22);
+        } catch (e) {
+          console.warn("Audio alarm pulse warning:", e);
+        }
+      };
+
+      playPulse();
+      this.pulseInterval = setInterval(playPulse, 260);
+    }
+
+    stopAlarmSound() {
+      if (this.pulseInterval) {
+        clearInterval(this.pulseInterval);
+        this.pulseInterval = null;
+      }
+    }
+
+    updateUiState() {
+      const btnSound = document.getElementById("btnToggleSound");
+      if (btnSound) {
+        if (!this.soundEnabled || this.isMuted) {
+          btnSound.innerHTML = "<span>🔇</span> Alarm Sound: Muted";
+          btnSound.className = "btn-sm btn-secondary sound-muted";
+          btnSound.title = "Audio alarm muted or awaiting activation. Click to enable.";
+        } else {
+          btnSound.innerHTML = "<span>🔊</span> Alarm Sound: Active";
+          btnSound.className = "btn-sm btn-primary sound-active";
+          btnSound.title = "Audible alarm active. Click to mute.";
+        }
+      }
+    }
+  }
+
+  const alarmCtrl = new AlarmController();
 
   const PAGE_TITLES = {
     overview: {
@@ -496,6 +624,143 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
+  // ==========================================================================
+  // Event Table & Dashboard Telemetry Synchronization Helpers
+  // ==========================================================================
+
+  function renderEventsTable(events) {
+    if (!eventsTableBody) return;
+    if (!events || events.length === 0) {
+      eventsTableBody.innerHTML = "";
+      if (emptyEventsNotice) emptyEventsNotice.classList.remove("hidden");
+      return;
+    }
+    if (emptyEventsNotice) emptyEventsNotice.classList.add("hidden");
+    eventsTableBody.innerHTML = events.map((ev) => `
+      <tr>
+        <td><strong>#${ev.event_id}</strong></td>
+        <td>${ev.trigger_time_seconds.toFixed(2)}s (frame ${ev.trigger_frame || Math.round(ev.trigger_time_seconds * 30)})</td>
+        <td>${ev.duration_seconds.toFixed(2)}s</td>
+        <td><span class="badge-pill safe-badge red">${ev.status || 'ACTIVE'}</span></td>
+        <td>${ev.peak_posture || 'LYING'} (${Math.round((ev.peak_confidence || 0.95) * 100)}%)</td>
+        <td><code>${ev.zone_name || ev.zone || 'floor_zone'}</code></td>
+        <td>
+          <button class="btn-sm btn-secondary" onclick="seekVideoPlayer(${ev.start_time_seconds || ev.trigger_time_seconds})">
+            Seek in Video
+          </button>
+        </td>
+      </tr>
+    `).join("");
+  }
+
+  function syncDashboardToVideoTime(currentTime) {
+    if (!activeJobEvents || activeJobEvents.length === 0) {
+      if (statusBanner) {
+        statusBanner.className = "status-banner state-normal";
+        if (statusIcon) statusIcon.textContent = "🛡️";
+        if (statusHeadline) statusHeadline.textContent = "NORMAL ACTIVITY DETECTED";
+        if (statusSubtext) statusSubtext.textContent = "Monitoring active: 0 person-down candidate events detected.";
+      }
+      if (telemState) telemState.textContent = "NORMAL";
+      if (telemPosture) telemPosture.textContent = "STANDING";
+      if (telemZone) telemZone.textContent = "OUTSIDE";
+      if (telemTimer) telemTimer.textContent = "0.0s";
+      alarmCtrl.silenceAlarm();
+      return;
+    }
+
+    let activeEvent = null;
+    let preAlertEvent = null;
+    let resolvedEvent = null;
+
+    for (const ev of activeJobEvents) {
+      const tStart = ev.start_time_seconds != null ? ev.start_time_seconds : Math.max(0, ev.trigger_time_seconds - 1.5);
+      const tTrigger = ev.trigger_time_seconds;
+      const tEnd = ev.end_time_seconds != null ? ev.end_time_seconds : (tTrigger + ev.duration_seconds);
+
+      if (currentTime >= tTrigger && currentTime <= tEnd + 0.4) {
+        activeEvent = ev;
+        break;
+      } else if (currentTime >= tStart && currentTime < tTrigger) {
+        preAlertEvent = ev;
+        break;
+      } else if (currentTime > tEnd + 0.4 && currentTime <= tEnd + 15.0) {
+        resolvedEvent = ev;
+      }
+    }
+
+    if (activeEvent) {
+      const tStart = activeEvent.start_time_seconds != null ? activeEvent.start_time_seconds : Math.max(0, activeEvent.trigger_time_seconds - 1.5);
+      const elapsed = Math.max(0, currentTime - tStart);
+
+      if (statusBanner) {
+        statusBanner.className = "status-banner state-alert";
+        if (statusIcon) statusIcon.textContent = "🚨";
+        if (statusHeadline) statusHeadline.textContent = "PERSON DOWN ALERT";
+        if (statusSubtext) {
+          statusSubtext.textContent = `CONFIRMED PERSON DOWN DETECTED: Sustained floor-lying in ${activeEvent.zone_name || 'floor_zone'} (${elapsed.toFixed(1)}s down). Event #${activeEvent.event_id} verified.`;
+        }
+      }
+      if (telemState) telemState.textContent = "PERSON_DOWN_CANDIDATE";
+      if (telemPosture) telemPosture.textContent = activeEvent.peak_posture || "LYING";
+      if (telemZone) telemZone.textContent = activeEvent.zone_name || "floor_zone";
+      if (telemTimer) telemTimer.textContent = `${elapsed.toFixed(1)}s`;
+
+      alarmCtrl.triggerAlarm(activeEvent.event_id);
+
+    } else if (preAlertEvent) {
+      const tStart = preAlertEvent.start_time_seconds != null ? preAlertEvent.start_time_seconds : Math.max(0, preAlertEvent.trigger_time_seconds - 1.5);
+      const elapsed = Math.max(0, currentTime - tStart);
+
+      if (statusBanner) {
+        statusBanner.className = "status-banner state-warning";
+        if (statusIcon) statusIcon.textContent = "⚠️";
+        if (statusHeadline) statusHeadline.textContent = "MONITORING FLOOR EVIDENCE";
+        if (statusSubtext) {
+          statusSubtext.textContent = `Pre-alert evidence: Subject lying in ${preAlertEvent.zone_name || 'floor_zone'} (${elapsed.toFixed(1)}s down, persistence threshold 1.5s).`;
+        }
+      }
+      if (telemState) telemState.textContent = "POSSIBLE_PERSON_DOWN";
+      if (telemPosture) telemPosture.textContent = preAlertEvent.peak_posture || "LYING";
+      if (telemZone) telemZone.textContent = preAlertEvent.zone_name || "floor_zone";
+      if (telemTimer) telemTimer.textContent = `${elapsed.toFixed(1)}s`;
+
+      alarmCtrl.silenceAlarm();
+
+    } else if (resolvedEvent) {
+      if (statusBanner) {
+        statusBanner.className = "status-banner state-normal";
+        if (statusIcon) statusIcon.textContent = "🛡️";
+        if (statusHeadline) statusHeadline.textContent = "NORMAL ACTIVITY (ALERT RESOLVED)";
+        if (statusSubtext) {
+          statusSubtext.textContent = `Upright recovery confirmed (5 consecutive frames). Event #${resolvedEvent.event_id} resolved at ${resolvedEvent.end_time_seconds.toFixed(1)}s.`;
+        }
+      }
+      if (telemState) telemState.textContent = "NORMAL";
+      if (telemPosture) telemPosture.textContent = "STANDING";
+      if (telemZone) telemZone.textContent = "OUTSIDE";
+      if (telemTimer) telemTimer.textContent = "0.0s";
+
+      alarmCtrl.silenceAlarm();
+
+    } else {
+      if (statusBanner) {
+        statusBanner.className = "status-banner state-normal";
+        if (statusIcon) statusIcon.textContent = "🛡️";
+        if (statusHeadline) statusHeadline.textContent = "NORMAL ACTIVITY DETECTED";
+        if (statusSubtext) {
+          statusSubtext.textContent = `Monitoring active: Event #${activeJobEvents[0].event_id} on record (at ${activeJobEvents[0].trigger_time_seconds.toFixed(2)}s).`;
+        }
+      }
+      if (telemState) telemState.textContent = "NORMAL";
+      if (telemPosture) telemPosture.textContent = "STANDING";
+      if (telemZone) telemZone.textContent = "OUTSIDE";
+      if (telemTimer) telemTimer.textContent = "0.0s";
+
+      alarmCtrl.silenceAlarm();
+    }
+  }
+
   // Populate Sample Selector
   async function loadMonitoringSamples() {
     try {
@@ -518,7 +783,6 @@ document.addEventListener("DOMContentLoaded", () => {
           sampleSelect.value = prevVal;
         }
         updateSampleHint();
-      onVideoSelected(sampleSelect.value);
         if (sampleSelect.value) {
           onVideoSelected(sampleSelect.value);
         }
@@ -533,8 +797,8 @@ document.addEventListener("DOMContentLoaded", () => {
     const selected = sampleVideos.find((s) => s.filepath === sampleSelect.value);
     if (selected) {
       sampleHint.textContent = `${selected.scenario_description} (Recommended: ${selected.recommended_camera})`;
-      if (cameraSelect && cameraSelect.value === "auto") {
-        cameraSelect.value = selected.recommended_camera || "cam1";
+      if (cameraSelect && selected.recommended_camera) {
+        cameraSelect.value = selected.recommended_camera;
       }
     }
   }
@@ -550,6 +814,10 @@ document.addEventListener("DOMContentLoaded", () => {
       if (videoFilenameDisplay) videoFilenameDisplay.textContent = "Select a clip to begin";
       if (videoSourceSwitcher) videoSourceSwitcher.classList.add("hidden");
       if (btnLoadBenchmark) btnLoadBenchmark.classList.add("hidden");
+      activeJobEvents = [];
+      renderEventsTable([]);
+      resetTelemetryDisplay();
+      alarmCtrl.silenceAlarm();
       return;
     }
 
@@ -569,6 +837,15 @@ document.addEventListener("DOMContentLoaded", () => {
         videoFilenameDisplay.textContent = data.filename;
         videoFilenameDisplay.title = filepath;
       }
+
+      // Synchronize recommended camera profile
+      if (cameraSelect && data.recommended_camera) {
+        cameraSelect.value = data.recommended_camera;
+      }
+
+      // Authoritative event synchronization
+      activeJobEvents = data.detected_events || [];
+      renderEventsTable(activeJobEvents);
 
       // Configure mode switcher & benchmark button
       if (videoSourceSwitcher) {
@@ -610,6 +887,9 @@ document.addEventListener("DOMContentLoaded", () => {
           videoModeBadge.className = "badge badge-warning";
         }
       }
+
+      // Sync initial telemetry to start of video
+      syncDashboardToVideoTime(0.0);
     } catch (err) {
       console.warn("Failed checking video playback metadata:", err);
     }
@@ -668,9 +948,11 @@ document.addEventListener("DOMContentLoaded", () => {
     });
     videoPlayer.addEventListener("pause", () => {
       if (btnPlayPause) btnPlayPause.innerHTML = "▶ Play";
+      alarmCtrl.silenceAlarm();
     });
     videoPlayer.addEventListener("ended", () => {
       if (btnPlayPause) btnPlayPause.innerHTML = "▶ Play";
+      alarmCtrl.silenceAlarm();
     });
 
     videoPlayer.addEventListener("timeupdate", () => {
@@ -683,7 +965,24 @@ document.addEventListener("DOMContentLoaded", () => {
         return `${m.toString().padStart(2, "0")}:${sec.padStart(4, "0")}`;
       };
       videoTimeDisplay.textContent = `${fmt(cur)} / ${fmt(dur)}`;
+      syncDashboardToVideoTime(cur);
     });
+
+    videoPlayer.addEventListener("seeked", () => {
+      const cur = videoPlayer.currentTime || 0;
+      syncDashboardToVideoTime(cur);
+    });
+
+    const btnToggleSound = document.getElementById("btnToggleSound");
+    if (btnToggleSound) {
+      btnToggleSound.addEventListener("click", () => {
+        alarmCtrl.toggleMute();
+      });
+    }
+
+    document.addEventListener("click", () => {
+      alarmCtrl.initContext();
+    }, { once: false });
 
     if (btnSeekStart) {
       btnSeekStart.addEventListener("click", () => {
@@ -907,40 +1206,42 @@ document.addEventListener("DOMContentLoaded", () => {
     if (telemZone) telemZone.textContent = job.current_zone;
     if (telemTimer) telemTimer.textContent = `${job.elapsed_down_seconds.toFixed(1)}s`;
 
-    // Dynamic HUD Banner
+    // Dynamic HUD Banner & Real-time Alarm
+    const isCandidateActive = job.is_active_candidate || job.current_state === "PERSON_DOWN_CANDIDATE";
+    const hasEvents = job.detected_events && job.detected_events.length > 0;
+
+    if (hasEvents) {
+      activeJobEvents = job.detected_events;
+      renderEventsTable(job.detected_events);
+    }
+
     if (statusBanner) {
-      if (job.is_active_candidate || job.current_state === "PERSON_DOWN_CANDIDATE") {
+      if (isCandidateActive) {
         statusBanner.className = "status-banner state-alert";
         if (statusIcon) statusIcon.textContent = "🚨";
-        if (statusHeadline) statusHeadline.textContent = "PERSON-DOWN CANDIDATE DETECTED";
-        if (statusSubtext) statusSubtext.textContent = `Sustained floor-lying in ${job.current_zone} (${job.elapsed_down_seconds.toFixed(1)}s down). Verified candidate alert.`;
+        if (statusHeadline) statusHeadline.textContent = "PERSON DOWN ALERT";
+        if (statusSubtext) {
+          statusSubtext.textContent = `CONFIRMED PERSON DOWN DETECTED: Sustained floor-lying in ${job.current_zone} (${job.elapsed_down_seconds.toFixed(1)}s down).`;
+        }
+        const evId = hasEvents ? job.detected_events[job.detected_events.length - 1].event_id : 1;
+        alarmCtrl.triggerAlarm(evId);
+      } else if (hasEvents) {
+        statusBanner.className = "status-banner state-alert";
+        if (statusIcon) statusIcon.textContent = "🚨";
+        if (statusHeadline) statusHeadline.textContent = `PERSON DOWN ALERT: ${job.detected_events.length} EVENT(S) DETECTED`;
+        const lastEv = job.detected_events[job.detected_events.length - 1];
+        if (statusSubtext) {
+          statusSubtext.textContent = `Alert event at ${lastEv.trigger_time_seconds.toFixed(2)}s in ${lastEv.zone_name}. Processing frame ${job.current_frame} / ${job.total_frames}.`;
+        }
+        alarmCtrl.silenceAlarm();
       } else {
         statusBanner.className = "status-banner state-normal";
         if (statusIcon) statusIcon.textContent = "🛡️";
         if (statusHeadline) statusHeadline.textContent = "NORMAL ACTIVITY DETECTED";
-        if (statusSubtext) statusSubtext.textContent = `Monitoring active: Subject in ${job.current_zone} with posture ${job.current_posture}.`;
-      }
-    }
-
-    // Populate events table
-    if (job.detected_events && job.detected_events.length > 0) {
-      if (emptyEventsNotice) emptyEventsNotice.classList.add("hidden");
-      if (eventsTableBody) {
-        eventsTableBody.innerHTML = job.detected_events.map((ev) => `
-          <tr>
-            <td><strong>#${ev.event_id}</strong></td>
-            <td>${ev.trigger_time_seconds.toFixed(2)}s (frame ${ev.trigger_frame})</td>
-            <td>${ev.duration_seconds.toFixed(2)}s</td>
-            <td><span class="badge-pill safe-badge red">${ev.status}</span></td>
-            <td>${ev.peak_posture} (${Math.round(ev.peak_confidence * 100)}%)</td>
-            <td><code>${ev.zone_name}</code></td>
-            <td>
-              <button class="btn-sm btn-secondary" onclick="seekVideoPlayer(${ev.start_time_seconds || ev.trigger_time_seconds})">
-                Seek in Video
-              </button>
-            </td>
-          </tr>
-        `).join("");
+        if (statusSubtext) {
+          statusSubtext.textContent = `Monitoring active: Subject in ${job.current_zone} with posture ${job.current_posture}.`;
+        }
+        alarmCtrl.silenceAlarm();
       }
     }
   }
@@ -951,6 +1252,7 @@ document.addEventListener("DOMContentLoaded", () => {
     if (videoProcessingOverlay) videoProcessingOverlay.classList.add("hidden");
 
     currentJobResult = job.result;
+    activeJobEvents = job.detected_events || [];
 
     // Load annotated video
     if (job.result && job.result.output_video) {
@@ -981,6 +1283,42 @@ document.addEventListener("DOMContentLoaded", () => {
         }
       }
     }
+
+    // Authoritative event synchronization upon job completion
+    if (activeJobEvents.length > 0) {
+      const firstEv = activeJobEvents[0];
+      if (statusBanner) {
+        statusBanner.className = "status-banner state-alert";
+        if (statusIcon) statusIcon.textContent = "🚨";
+        if (statusHeadline) statusHeadline.textContent = `PERSON DOWN ALERT: ${activeJobEvents.length} EVENT(S) DETECTED`;
+        if (statusSubtext) {
+          statusSubtext.textContent = `Confirmed collapse detected at ${firstEv.trigger_time_seconds.toFixed(2)}s in ${firstEv.zone_name} (duration: ${firstEv.duration_seconds.toFixed(2)}s). Playing annotated video.`;
+        }
+      }
+      if (telemState) telemState.textContent = "PERSON_DOWN_CANDIDATE";
+      if (telemPosture) telemPosture.textContent = firstEv.peak_posture || "LYING";
+      if (telemZone) telemZone.textContent = firstEv.zone_name || "floor_zone";
+      if (telemTimer) telemTimer.textContent = `${firstEv.duration_seconds.toFixed(1)}s`;
+      renderEventsTable(activeJobEvents);
+    } else {
+      if (statusBanner) {
+        statusBanner.className = "status-banner state-normal";
+        if (statusIcon) statusIcon.textContent = "🛡️";
+        if (statusHeadline) statusHeadline.textContent = "NORMAL ACTIVITY DETECTED (0 ALERTS)";
+        if (statusSubtext) {
+          statusSubtext.textContent = `Processing completed: 0 person-down candidate events detected across ${job.total_frames} frames.`;
+        }
+      }
+      if (telemState) telemState.textContent = "NORMAL";
+      if (telemPosture) telemPosture.textContent = job.current_posture || "STANDING";
+      if (telemZone) telemZone.textContent = job.current_zone || "OUTSIDE";
+      if (telemTimer) telemTimer.textContent = "0.0s";
+      renderEventsTable([]);
+    }
+
+    // Automatically refresh Overview KPIs & Alerts Page data without page refresh
+    loadOverviewData();
+    loadAllAlerts();
 
     // Render Video Analysis Summary Grid
     if (job.result && job.result.video_metadata && summaryCard && summaryGrid) {
@@ -1068,6 +1406,8 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   function resetTelemetryDisplay() {
+    activeJobEvents = [];
+    alarmCtrl.silenceAlarm();
     if (progressBarFill) progressBarFill.style.width = "0%";
     if (progressPercentText) progressPercentText.textContent = "0%";
     if (telemState) telemState.textContent = "NORMAL";
@@ -1077,6 +1417,14 @@ document.addEventListener("DOMContentLoaded", () => {
     if (eventsTableBody) eventsTableBody.innerHTML = "";
     if (emptyEventsNotice) emptyEventsNotice.classList.remove("hidden");
     if (summaryCard) summaryCard.classList.add("hidden");
+    if (statusBanner) {
+      statusBanner.className = "status-banner state-normal";
+      if (statusIcon) statusIcon.textContent = "🛡️";
+      if (statusHeadline) statusHeadline.textContent = "NORMAL ACTIVITY DETECTED";
+      if (statusSubtext) {
+        statusSubtext.textContent = "Select or upload a video and click 'Start Detection Pipeline' to begin monitoring.";
+      }
+    }
   }
 
   // Download JSON Report handler

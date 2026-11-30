@@ -103,9 +103,35 @@ def test_evaluations_download(client):
     assert res.status_code == 200
     assert "application/json" in res.headers["content-type"]
 
+    # Verify downloading complete MCFD evaluation report from phase 7 processed dir
+    res_complete = client.get("/api/evaluations/download/complete_mcfd_evaluation_report.json")
+    assert res_complete.status_code == 200
+    assert "application/json" in res_complete.headers["content-type"]
+    assert res_complete.json()["aggregate_event_metrics"]["event_recall"] == 0.6
+
     # Attempt path traversal rejection
     res_bad = client.get("/api/evaluations/download/../configs/zones_config.yaml")
     assert res_bad.status_code in (404, 400)
+
+
+def test_job_report_download(client):
+    # Non-existent job
+    res_bad = client.get("/api/jobs/nonexistent_job_123/report")
+    assert res_bad.status_code == 404
+
+    # Setup mock completed job in JOBS
+    from src.api.app import JOBS
+    test_id = "test_job_report_download"
+    JOBS[test_id] = {
+        "job_id": test_id,
+        "status": "COMPLETED",
+        "result": {"summary": "test_report_data", "events": []},
+    }
+    res_good = client.get(f"/api/jobs/{test_id}/report")
+    assert res_good.status_code == 200
+    assert "application/json" in res_good.headers["content-type"]
+    assert res_good.json()["summary"] == "test_report_data"
+    del JOBS[test_id]
 
 
 def test_zones_and_previews(client):
@@ -116,7 +142,8 @@ def test_zones_and_previews(client):
     assert "cam2" in data
     assert "cam1_chute09" in data
     assert data["cam1"]["status"] == "VALIDATED"
-    assert data["cam1_chute09"]["status"] == "REQUIRES_MANUAL_REVIEW"
+    assert data["cam1_chute09"]["status"] == "VALIDATED"
+    assert len(data["cam1_chute09"]["zones"]) >= 2
 
     # Calibration previews
     res_p1 = client.get("/api/zones/preview/cam1")

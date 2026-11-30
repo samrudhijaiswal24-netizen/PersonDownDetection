@@ -54,6 +54,13 @@ class JobCreationResponse(BaseModel):
 class DetectedEventItem(BaseModel):
     """Item representing a detected candidate event."""
     event_id: int
+    track_id: Optional[int] = 1
+    timestamp: Optional[float] = None
+    zone: Optional[str] = "FLOOR"
+    posture: Optional[str] = "LYING"
+    temporal_state: Optional[str] = "PERSON_DOWN_CANDIDATE"
+    confidence: Optional[float] = 0.0
+    reason: Optional[str] = "verified_floor_lying_persistence"
     start_frame: int
     trigger_frame: int
     end_frame: int
@@ -83,9 +90,13 @@ class JobStatusResponse(BaseModel):
     elapsed_down_seconds: float = 0.0
     is_active_candidate: bool = False
     events_detected_count: int = 0
+    total_active_tracks: int = 0
+    active_tracks: List[Dict[str, Any]] = Field(default_factory=list)
     detected_events: List[DetectedEventItem] = Field(default_factory=list)
     error_message: Optional[str] = None
     result: Optional[Dict[str, Any]] = None
+    video_filename: Optional[str] = None
+    video_url: Optional[str] = None
 
 
 # ============================================================================

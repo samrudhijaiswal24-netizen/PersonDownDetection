@@ -4,7 +4,7 @@ Renders visual overlays onto video frames: bounding boxes, confidence tags,
 COCO 17-keypoint pose skeletons, and telemetry HUD.
 """
 
-from typing import List, Optional, Tuple
+from typing import Any, List, Optional, Tuple, Union
 import cv2
 import numpy as np
 
@@ -84,19 +84,29 @@ class VideoAnnotator:
                 cv2.circle(frame, (x, y), self.point_radius + 1, (0, 0, 0), 1, cv2.LINE_AA)
 
     POSTURE_COLORS = {
-        "STANDING": (0, 200, 0),      # Bright Green
-        "SITTING": (255, 180, 0),     # Azure / Sky Blue
-        "LYING": (30, 30, 230),       # High-visibility Red / Crimson
-        "UNKNOWN": (140, 140, 140),   # Neutral Gray
+        "STANDING": (0, 200, 0),             # Bright Green
+        "SITTING": (255, 180, 0),            # Azure / Sky Blue
+        "LYING": (30, 30, 230),              # High-visibility Red / Crimson
+        "UNKNOWN": (140, 140, 140),          # Neutral Gray
+        "UNVERIFIED_DETECTION": (120, 120, 120),  # Dim Gray
+    }
+
+    RISK_COLORS = {
+        "PERSON_DOWN_CANDIDATE": (0, 0, 255),       # Bright Red Alert
+        "POSSIBLE_PERSON_DOWN": (0, 165, 255),      # Orange/Amber Warning
+        "UNKNOWN": (140, 140, 140),                 # Neutral Gray
+        "NORMAL": (0, 200, 0),                      # Safe Green
     }
 
     def draw_bounding_box(
         self,
         frame: np.ndarray,
-        detection: PersonDetection,
-        person_idx: int,
+        detection: Any,
+        person_idx: int = 0,
+        track_id: Optional[int] = None,
+        risk_state: Optional[str] = None,
     ) -> None:
-        """Draws bounding box with posture classification label tag."""
+        """Draws bounding box with track ID, confidence, posture, and risk state tag."""
         x1, y1 = int(round(detection.x1)), int(round(detection.y1))
         x2, y2 = int(round(detection.x2)), int(round(detection.y2))
 
@@ -106,14 +116,29 @@ class VideoAnnotator:
         x2, y2 = min(w - 1, x2), min(h - 1, y2)
 
         posture = getattr(detection, "posture", "UNKNOWN") or "UNKNOWN"
-        box_color = self.POSTURE_COLORS.get(posture, self.BOX_COLOR)
-        thickness = self.line_thickness + (1 if posture == "LYING" else 0)
+        t_id = track_id if track_id is not None else getattr(detection, "track_id", person_idx + 1)
+
+        # Color coding: risk_state takes priority if in candidate or warning state
+        if risk_state == "PERSON_DOWN_CANDIDATE":
+            box_color = self.RISK_COLORS["PERSON_DOWN_CANDIDATE"]
+            thickness = self.line_thickness + 2
+        elif risk_state == "POSSIBLE_PERSON_DOWN":
+            box_color = self.RISK_COLORS["POSSIBLE_PERSON_DOWN"]
+            thickness = self.line_thickness + 1
+        else:
+            box_color = self.POSTURE_COLORS.get(posture, self.BOX_COLOR)
+            thickness = self.line_thickness + (1 if posture == "LYING" else 0)
 
         # Bounding box rectangle
         cv2.rectangle(frame, (x1, y1), (x2, y2), box_color, thickness, cv2.LINE_AA)
 
-        # Label banner: "Person #1: 92% | STANDING"
-        label = f"Person #{person_idx + 1}: {detection.confidence * 100:.0f}% | {posture}"
+        # Label banner: "Person #1: 92% | STANDING" or "Person #2: 18% | LYING | ALERT"
+        conf_val = float(getattr(detection, "confidence", 0.0))
+        label_parts = [f"Person #{t_id}: {conf_val * 100:.0f}%", posture]
+        if risk_state and risk_state in ("PERSON_DOWN_CANDIDATE", "POSSIBLE_PERSON_DOWN"):
+            label_parts.append("ALERT" if risk_state == "PERSON_DOWN_CANDIDATE" else "WARN")
+        label = " | ".join(label_parts)
+
         font = cv2.FONT_HERSHEY_SIMPLEX
         font_scale = 0.5
         font_thickness = 1

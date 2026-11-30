@@ -6,6 +6,7 @@ Supports CUDA acceleration and robust error handling.
 
 from dataclasses import dataclass
 from pathlib import Path
+import threading
 from typing import List, Optional, Tuple, Union
 import logging
 import numpy as np
@@ -64,7 +65,7 @@ class YOLOPoseDetector:
         self,
         model_path: Union[str, Path] = "models/pretrained/yolo11n-pose.pt",
         device: Optional[str] = None,
-        conf_threshold: float = 0.5,
+        conf_threshold: float = 0.12,
         iou_threshold: float = 0.45,
     ):
         """
@@ -73,12 +74,13 @@ class YOLOPoseDetector:
         Args:
             model_path: Path to YOLO11-Pose weights file (.pt).
             device: 'cuda', 'cuda:0', 'cpu', or None (auto-detect).
-            conf_threshold: Minimum confidence score for person detection.
+            conf_threshold: Minimum confidence score for person detection (default 0.12 for two-tier tracking).
             iou_threshold: NMS IoU threshold.
         """
         self.model_path = Path(model_path)
         self.conf_threshold = conf_threshold
         self.iou_threshold = iou_threshold
+        self._infer_lock = threading.Lock()
 
         # Device selection: prefer CUDA if available
         if device is None:
@@ -127,13 +129,14 @@ class YOLOPoseDetector:
             return []
 
         try:
-            results = self.model.predict(
-                source=frame,
-                conf=self.conf_threshold,
-                iou=self.iou_threshold,
-                device=self.device,
-                verbose=False,
-            )
+            with self._infer_lock:
+                results = self.model.predict(
+                    source=frame,
+                    conf=self.conf_threshold,
+                    iou=self.iou_threshold,
+                    device=self.device,
+                    verbose=False,
+                )
         except Exception as e:
             logger.error(f"Inference error in YOLOPoseDetector: {e}")
             raise RuntimeError(f"YOLO inference failed: {e}") from e

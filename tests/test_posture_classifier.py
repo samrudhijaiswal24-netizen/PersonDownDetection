@@ -338,3 +338,160 @@ def test_relaxed_keypoint_confidence_fallback():
     assert features["torso_angle"] >= 80.0
     assert features["torso_vertical_ratio"] > 0.0
 
+
+# =========================================================================
+# Phase 3.2: P1 PostureSmoother UNVERIFIED_DETECTION Tests
+# =========================================================================
+
+def test_posture_smoother_single_unverified_detection():
+    """Verify that a single UNVERIFIED_DETECTION observation returns unverified without KeyError."""
+    smoother = PostureSmoother(window_size=5)
+    raw = PostureResult(
+        posture=PostureType.UNVERIFIED_DETECTION,
+        confidence=0.25,
+        reasons=["Unverified clutter"],
+    )
+    res = smoother.update(raw)
+    assert res.posture == PostureType.UNVERIFIED_DETECTION
+    assert res.confidence == 0.25
+    assert res.label == "UNVERIFIED_DETECTION"
+
+
+def test_posture_smoother_repeated_unverified_detections():
+    """Verify that repeated UNVERIFIED_DETECTION observations consistently pass through without error."""
+    smoother = PostureSmoother(window_size=5)
+    for i in range(7):
+        raw = PostureResult(
+            posture=PostureType.UNVERIFIED_DETECTION,
+            confidence=0.20 + (i * 0.01),
+            reasons=[f"Unverified proposal {i}"],
+        )
+        res = smoother.update(raw)
+        assert res.posture == PostureType.UNVERIFIED_DETECTION
+        assert not res.posture in (PostureType.STANDING, PostureType.SITTING, PostureType.LYING)
+
+
+def test_posture_smoother_mixed_valid_and_unverified():
+    """
+    Verify that an unverified observation arriving during valid postures
+    does not raise KeyError, does not convert into a standard posture,
+    and returns UNVERIFIED_DETECTION.
+    """
+    smoother = PostureSmoother(window_size=5)
+    standing = PostureResult(posture=PostureType.STANDING, confidence=0.90, reasons=["Upright"])
+    unverified = PostureResult(posture=PostureType.UNVERIFIED_DETECTION, confidence=0.25, reasons=["Low conf"])
+
+    # 2 standing frames
+    r1 = smoother.update(standing)
+    assert r1.posture == PostureType.STANDING
+    r2 = smoother.update(standing)
+    assert r2.posture == PostureType.STANDING
+
+    # 1 unverified frame amidst standing -> must NOT convert to STANDING
+    r3 = smoother.update(unverified)
+    assert r3.posture == PostureType.UNVERIFIED_DETECTION
+    assert r3.confidence == 0.25
+
+
+def test_posture_smoother_recovery_after_unverified():
+    """
+    Verify that valid posture observations immediately after unverified observations
+    correctly smooth and recover to the valid posture without distortion.
+    """
+    smoother = PostureSmoother(window_size=5)
+    unverified = PostureResult(posture=PostureType.UNVERIFIED_DETECTION, confidence=0.25, reasons=["Clutter"])
+    lying = PostureResult(posture=PostureType.LYING, confidence=0.85, reasons=["Horizontal torso"])
+
+    # Fill window with unverified detections
+    for _ in range(5):
+        smoother.update(unverified)
+
+    # Next observation is valid LYING -> must recover cleanly to LYING
+    rec1 = smoother.update(lying)
+    assert rec1.posture == PostureType.LYING
+    assert rec1.confidence >= 0.50
+
+    # Continued LYING strengthens confidence
+    rec2 = smoother.update(lying)
+    assert rec2.posture == PostureType.LYING
+    assert rec2.confidence >= 0.80
+
+
+def test_posture_smoother_preserves_supported_posture_smoothing():
+    """Verify that existing smoothing logic (e.g. 1 transient jitter frame suppressed) remains intact."""
+    smoother = PostureSmoother(window_size=5)
+    standing = PostureResult(posture=PostureType.STANDING, confidence=0.90, reasons=["Upright"])
+    sitting_jitter = PostureResult(posture=PostureType.SITTING, confidence=0.60, reasons=["Jitter"])
+
+    smoother.update(standing)
+    smoother.update(standing)
+    smoother.update(standing)
+    # 1 frame sitting jitter
+    res_jitter = smoother.update(sitting_jitter)
+    assert res_jitter.posture == PostureType.STANDING  # Suppressed by majority standing
+
+    # 4 consecutive sitting frames transition to SITTING
+    sitting = PostureResult(posture=PostureType.SITTING, confidence=0.90, reasons=["Seated"])
+    smoother.update(sitting)
+    smoother.update(sitting)
+    res_sitting = smoother.update(sitting)
+    assert res_sitting.posture == PostureType.SITTING
+
+
+class TestForeshortenedPostureClassification:
+    """Tests for perspective-foreshortened forward-lying detection."""
+
+    def setup_method(self):
+        self.classifier = PostureClassifier()
+
+    def test_foreshortened_forward_lying_classified_as_lying(self):
+        """
+        Verify that a person lying forward/diagonally towards the camera
+        with near-square bounding box (AR >= 0.95) and vertically compressed torso
+        (torso_v_ratio <= 0.32) is correctly classified as LYING.
+        """
+        # Box: 130 width, 127 height (AR = 1.02)
+        box = np.array([100.0, 100.0, 230.0, 227.0])
+        kpts = np.zeros((17, 3), dtype=np.float32)
+
+        # 5: L_SHOULDER, 6: R_SHOULDER, 11: L_HIP, 12: R_HIP
+        # Shoulder midpoint: (150, 120), Hip midpoint: (180, 145)
+        # dy = 25, dx = 30 -> angle ~ 40 deg, dy / 127 = 0.197 <= 0.32
+        kpts[5] = [140.0, 120.0, 0.85]
+        kpts[6] = [160.0, 120.0, 0.85]
+        kpts[11] = [170.0, 145.0, 0.80]
+        kpts[12] = [190.0, 145.0, 0.80]
+        kpts[0] = [150.0, 110.0, 0.90]  # nose
+        kpts[1] = [145.0, 108.0, 0.85]  # eye
+        kpts[2] = [155.0, 108.0, 0.85]  # eye
+
+        res = self.classifier.classify(kpts, box)
+        assert res.posture == PostureType.LYING
+        assert res.confidence >= 0.60
+        assert any("foreshortened" in r.lower() for r in res.reasons)
+
+    def test_foreshortened_lying_crouch_protection(self):
+        """
+        Verify that standing on straight vertical legs with moderate AR does not
+        trigger lying even if the torso is bent forward.
+        """
+        # Box: AR = 0.80 (width 80, height 100)
+        box = np.array([100.0, 100.0, 180.0, 200.0])
+        kpts = np.zeros((17, 3), dtype=np.float32)
+
+        # Torso bent forward
+        kpts[5] = [120.0, 120.0, 0.85]
+        kpts[6] = [140.0, 120.0, 0.85]
+        kpts[11] = [130.0, 140.0, 0.85]
+        kpts[12] = [150.0, 140.0, 0.85]
+        # Legs straight (knee angle > 145 deg, thigh vertical ratio >= 0.20)
+        kpts[13] = [130.0, 170.0, 0.85]  # L_KNEE
+        kpts[15] = [130.0, 198.0, 0.85]  # L_ANKLE
+        kpts[14] = [150.0, 170.0, 0.85]  # R_KNEE
+        kpts[16] = [150.0, 198.0, 0.85]  # R_ANKLE
+
+        res = self.classifier.classify(kpts, box)
+        assert res.posture == PostureType.STANDING
+
+
+

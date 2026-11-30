@@ -267,9 +267,10 @@ class TestRealConfigFile:
         assert cam2.status == "VALIDATED"
         assert len(cam2.zones) == 2
 
-        # cam1_chute09 is marked as requiring manual review
+        # cam1_chute09 is validated with calibrated floor and furniture zones
         cam09 = zm.camera_configs["cam1_chute09"]
-        assert cam09.status == "REQUIRES_MANUAL_REVIEW"
+        assert cam09.status == "VALIDATED"
+        assert len(cam09.zones) >= 2
 
 
 class TestResolutionAwareCoordinateScaling:
@@ -389,4 +390,41 @@ class TestResolutionAwareCoordinateScaling:
     def test_unknown_camera_returns_empty_scaled_zones(self, sample_zone_manager):
         scaled = sample_zone_manager.get_scaled_zones("non_existent_camera", (1280, 720))
         assert scaled == []
+
+    def test_chute09_calibrated_zones_from_default_config(self):
+        """Phase 3.2 P2: Verify cam1_chute09 has validated floor and safe furniture zones."""
+        config_path = Path("configs/zones_config.yaml")
+        assert config_path.exists()
+        zm = ZoneManager(config_path=config_path)
+
+        assert "cam1_chute09" in zm.camera_configs
+        cam_cfg = zm.camera_configs["cam1_chute09"]
+        assert cam_cfg.status == "VALIDATED"
+        assert len(cam_cfg.zones) >= 2
+
+        zone_names = [z.name for z in cam_cfg.zones]
+        assert "floor_zone" in zone_names
+        assert "chair_table_zone" in zone_names
+
+        # Fall position on floor (x=290, y=275)
+        res_fall = zm.classify_zone(
+            "cam1_chute09", "LYING", None, [226.0, 143.0, 360.0, 275.0], frame_dimensions=(720, 480)
+        )
+        assert res_fall.zone_type == ZoneType.FLOOR_ZONE
+        assert res_fall.event_classification == ZoneEventClassification.FLOOR_LYING_CANDIDATE
+
+        # Sitting position on chair at table (x=407, y=329)
+        res_chair = zm.classify_zone(
+            "cam1_chute09", "SITTING", None, [330.0, 176.0, 484.0, 329.0], frame_dimensions=(720, 480)
+        )
+        assert res_chair.zone_type == ZoneType.BED_SOFA_ZONE
+        assert res_chair.event_classification == ZoneEventClassification.NORMAL_ACTIVITY
+
+        # Outside zone in doorway (x=40, y=80)
+        res_door = zm.classify_zone(
+            "cam1_chute09", "STANDING", None, [20.0, 20.0, 60.0, 100.0], frame_dimensions=(720, 480)
+        )
+        assert res_door.zone_type == ZoneType.OUTSIDE_ZONE
+        assert res_door.event_classification == ZoneEventClassification.NORMAL_ACTIVITY
+
 

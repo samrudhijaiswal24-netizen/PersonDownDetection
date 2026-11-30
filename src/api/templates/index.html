@@ -309,6 +309,11 @@
               <div id="statusSubtext" class="status-subtext">Select or upload a video and click 'Start Detection Pipeline' to begin monitoring.</div>
             </div>
           </div>
+          <div class="status-actions">
+            <button id="btnToggleSound" class="btn-sm btn-secondary sound-muted" type="button" title="Enable audible alarm for confirmed person-down events">
+              <span>🔇</span> Alarm Sound: Muted
+            </button>
+          </div>
         </div>
 
         <!-- Telemetry Micro-Cards -->
@@ -460,7 +465,7 @@
                 <option value="auto" selected>Auto-Detect from Video / Filename</option>
                 <option value="cam1">MCFD Camera 1 (Corner View - Bed/Sofa Right, Floor Center)</option>
                 <option value="cam2">MCFD Camera 2 (Axial View - Bed/Sofa Wall, Floor Center)</option>
-                <option value="cam1_chute09">MCFD Camera 1 (Chute 09 Uncalibrated Profile)</option>
+                <option value="cam1_chute09">MCFD Camera 1 (Chute 09 Calibrated - Chair/Table + Sofa + Floor)</option>
               </select>
             </div>
 
@@ -868,7 +873,7 @@
             <div class="camera-btn-group">
               <button class="btn-sm btn-secondary cam-btn active" data-cam="cam1">Camera 1 (Corner)</button>
               <button class="btn-sm btn-secondary cam-btn" data-cam="cam2">Camera 2 (Axial)</button>
-              <button class="btn-sm btn-secondary cam-btn" data-cam="cam1_chute09">Chute 09 (Review)</button>
+              <button class="btn-sm btn-secondary cam-btn" data-cam="cam1_chute09">Camera 1 (Chute 09 Calibrated)</button>
             </div>
           </div>
 

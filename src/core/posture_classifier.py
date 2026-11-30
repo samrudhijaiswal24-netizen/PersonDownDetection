@@ -22,6 +22,7 @@ class PostureType(str, Enum):
     SITTING = "SITTING"
     LYING = "LYING"
     UNKNOWN = "UNKNOWN"
+    UNVERIFIED_DETECTION = "UNVERIFIED_DETECTION"
 
 
 @dataclass
@@ -260,10 +261,41 @@ class PostureClassifier:
 
         return features
 
+    def is_unverified_clutter(
+        self,
+        keypoints: np.ndarray,
+        box: np.ndarray,
+        detection_confidence: Optional[float] = None,
+    ) -> bool:
+        """
+        Detects whether a proposal corresponds to inanimate clutter, furniture,
+        or degenerate false positives rather than an articulated human.
+        """
+        if keypoints is None or len(keypoints) < 17:
+            return True
+
+        if detection_confidence is not None and detection_confidence < 0.25:
+            valid_mask = keypoints[:, 2] >= 0.25
+            if np.sum(valid_mask) < 3:
+                return True
+
+        valid_mask = keypoints[:, 2] >= self.kpt_conf_thresh
+        if np.sum(valid_mask) >= 2:
+            pts = keypoints[valid_mask, :2]
+            span_y = float(np.ptp(pts[:, 1]))
+            span_x = float(np.ptp(pts[:, 0]))
+            box_h = max(1.0, float(box[3] - box[1]))
+            box_w = max(1.0, float(box[2] - box[0]))
+            if span_y < 0.04 * box_h and span_x < 0.04 * box_w:
+                return True
+
+        return False
+
     def classify(
         self,
         keypoints: np.ndarray,
         box: np.ndarray,
+        detection_confidence: Optional[float] = None,
     ) -> PostureResult:
         """
         Classifies posture from pose keypoints and bounding box.
@@ -286,13 +318,28 @@ class PostureClassifier:
         valid_kpts = int(features.get("valid_keypoints_count", 0))
         reasons = []
 
-        # 1. Check Keypoint Reliability
+        # 1. Check Keypoint Reliability & Clutter Verification
         if valid_kpts < self.min_valid_kpts:
+            if detection_confidence is not None and detection_confidence < 0.25:
+                return PostureResult(
+                    posture=PostureType.UNVERIFIED_DETECTION,
+                    confidence=0.25,
+                    features=features,
+                    reasons=[f"Unverified detection: low confidence ({detection_confidence:.2f}) and insufficient keypoints ({valid_kpts})"],
+                )
             return PostureResult(
                 posture=PostureType.UNKNOWN,
                 confidence=0.5,
                 features=features,
                 reasons=[f"Insufficient valid keypoints ({valid_kpts} < {self.min_valid_kpts})"],
+            )
+
+        if self.is_unverified_clutter(keypoints, box, detection_confidence):
+            return PostureResult(
+                posture=PostureType.UNVERIFIED_DETECTION,
+                confidence=0.25,
+                features=features,
+                reasons=["Unverified clutter: keypoint topology exhibits degenerate spatial clumping"],
             )
 
         aspect_ratio = features["aspect_ratio"]
@@ -305,6 +352,18 @@ class PostureClassifier:
         # Body orientation flags
         is_horizontally_elongated = (aspect_ratio >= self.lying_aspect_ratio_min)
         is_vertically_slender = (aspect_ratio <= self.standing_aspect_ratio_max)
+
+        # Foreshortened lying: person lying forward/diagonally towards camera in perspective
+        # produces a near-square box (AR >= 0.95) with vertically compressed torso (v_ratio <= 0.32)
+        # and legs extended along the floor rather than seated at a chair angle (70-125 deg)
+        is_foreshortened_lying = (
+            not is_horizontally_elongated
+            and aspect_ratio >= 0.95
+            and torso_v_ratio <= 0.32
+            and 0.0 <= torso_angle < 75.0
+            and valid_kpts >= 6
+            and not (70.0 <= knee_angle <= 125.0)
+        )
 
         # Scores for candidate postures
         s_lying = 0.0
@@ -322,7 +381,7 @@ class PostureClassifier:
                 reasons.append(f"Torso horizontal ({torso_angle:.1f} deg <= {self.lying_torso_angle_max} deg)")
             elif torso_angle >= self.standing_torso_angle_min:
                 # Vertical/upright torso
-                if is_horizontally_elongated and torso_v_ratio < 0.28:
+                if (is_horizontally_elongated or is_foreshortened_lying) and torso_v_ratio <= 0.32:
                     # Foreshortened lying: 2D torso appears inclined due to perspective, but body is horizontal
                     s_lying += 0.35
                     s_sitting += 0.15
@@ -334,7 +393,7 @@ class PostureClassifier:
                     reasons.append(f"Torso upright ({torso_angle:.1f} deg >= {self.standing_torso_angle_min} deg)")
             else:
                 # Intermediate/inclined torso (38 - 50 deg)
-                if is_horizontally_elongated:
+                if is_horizontally_elongated or is_foreshortened_lying:
                     s_lying += 0.35
                     s_sitting += 0.15
                     reasons.append(f"Torso inclined on horizontal body ({torso_angle:.1f} deg)")
@@ -354,6 +413,9 @@ class PostureClassifier:
             if span_ratio >= 1.0:
                 s_lying += 0.15
             reasons.append(f"Elongated aspect ratio (W/H={aspect_ratio:.2f})")
+        elif is_foreshortened_lying:
+            s_lying += 0.40
+            reasons.append(f"Foreshortened aspect ratio (W/H={aspect_ratio:.2f}, torso_v_ratio={torso_v_ratio:.2f})")
         elif is_vertically_slender:
             s_standing += 0.35
             if span_ratio <= 0.65:
@@ -457,6 +519,8 @@ class PostureSmoother:
     def update(self, result: PostureResult) -> PostureResult:
         """
         Updates sliding history and returns temporally smoothed PostureResult.
+        Safely handles UNVERIFIED_DETECTION without converting it to supported postures
+        or raising a KeyError.
 
         Args:
             result: Raw frame-level PostureResult.
@@ -465,6 +529,11 @@ class PostureSmoother:
             Smoothed PostureResult.
         """
         self.history.append(result)
+
+        # UNVERIFIED_DETECTION represents clutter / insufficient keypoint evidence;
+        # pass it through without converting to standard postures.
+        if result.posture == PostureType.UNVERIFIED_DETECTION:
+            return result
 
         if len(self.history) == 1:
             return result
@@ -479,10 +548,15 @@ class PostureSmoother:
 
         total_weight = 0.0
         for i, item in enumerate(self.history):
+            if item.posture not in votes:
+                continue  # Unverified detections do not vote for standard postures
             recency = 1.0 + (i / len(self.history))  # Recent frames have higher weight
             w = item.confidence * recency
             votes[item.posture] += w
             total_weight += w
+
+        if total_weight <= 0.0:
+            return result
 
         best_posture = max(votes.items(), key=lambda kv: kv[1])[0]
         smoothed_conf = votes[best_posture] / max(1e-5, total_weight)
