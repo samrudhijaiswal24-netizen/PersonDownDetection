@@ -22,7 +22,7 @@
     }
   </style>
 
-  <link rel="stylesheet" href="/static/style.css?v=7.2.2">
+  <link rel="stylesheet" href="/static/style.css?v=7.3.1">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
@@ -333,6 +333,20 @@
           <div class="telem-card">
             <div class="telem-label">Floor Down Timer</div>
             <div id="telemTimer" class="telem-value">0.0s</div>
+          </div>
+        </div>
+
+        <!-- Person-Wise Activity / Posture Monitoring List -->
+        <div id="personWisePanel" class="glass-card person-wise-card">
+          <div class="card-header-flex">
+            <div>
+              <h2 class="card-title">👥 Person-Wise Activity & Posture List</h2>
+              <div class="card-subtitle">Live per-track posture, spatial zone, and temporal status synchronized with video output</div>
+            </div>
+            <span id="personWiseCountBadge" class="badge-pill hardware-badge">0 Active Tracks</span>
+          </div>
+          <div id="personWiseList" class="person-wise-list">
+            <div class="person-wise-empty">No active tracked persons yet. Start the detection pipeline to view per-person posture and status.</div>
           </div>
         </div>
 
@@ -1033,6 +1047,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=7.2.2"></script>
+  <script src="/static/app.js?v=7.3.1"></script>
 </body>
 </html>

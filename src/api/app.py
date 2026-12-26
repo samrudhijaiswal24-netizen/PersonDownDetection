@@ -326,14 +326,34 @@ def _execute_processing_job(job_id: str, input_path: Path, camera_id: str, max_f
         job_record["progress_percent"] = pct
         job_record["events_detected_count"] = ev_count
 
+    raw_timeline: List[Dict[str, Any]] = []
+    timeline_state: Dict[str, Any] = {"prev_sig": None, "last_frame": -1}
+
     def frame_callback(f_idx: int, frame_bgr, telemetry: Dict[str, Any]):
+        active_tracks_frame = telemetry.get("active_tracks", [])
         job_record["current_posture"] = telemetry.get("posture", "UNKNOWN")
         job_record["current_zone"] = telemetry.get("zone_name") or "OUTSIDE"
         job_record["has_person"] = telemetry.get("has_person", False)
         job_record["elapsed_down_seconds"] = telemetry.get("elapsed_down_seconds", 0.0)
         job_record["is_active_candidate"] = telemetry.get("is_active_candidate", False)
         job_record["total_active_tracks"] = telemetry.get("total_active_tracks", 0)
-        job_record["active_tracks"] = telemetry.get("active_tracks", [])
+        job_record["active_tracks"] = active_tracks_frame
+
+        sig = tuple(
+            (
+                t.get("track_id"),
+                t.get("status"),
+                t.get("posture"),
+                t.get("zone"),
+                t.get("temporal_state"),
+            )
+            for t in active_tracks_frame
+        )
+        any_down = any((t.get("elapsed_down_seconds") or 0) > 0 for t in active_tracks_frame)
+        if sig != timeline_state["prev_sig"] or (any_down and (f_idx - timeline_state["last_frame"]) >= 6):
+            raw_timeline.append({"frame": f_idx, "active_tracks": active_tracks_frame})
+            timeline_state["prev_sig"] = sig
+            timeline_state["last_frame"] = f_idx
 
     def cancel_check() -> bool:
         return job_record.get("cancelled", False)
@@ -356,12 +376,28 @@ def _execute_processing_job(job_id: str, input_path: Path, camera_id: str, max_f
             job_record["message"] = "Processing was cancelled by user request."
             logger.warning(f"Job {job_id} was cancelled by user.")
         else:
+            video_fps = float(report.get("video_metadata", {}).get("fps") or 30.0)
+            track_timeline = [
+                {
+                    "frame": entry["frame"],
+                    "time_seconds": round(max(0, entry["frame"] - 1) / max(1.0, video_fps), 3),
+                    "active_tracks": entry["active_tracks"],
+                }
+                for entry in raw_timeline
+            ]
+            job_record["track_timeline"] = track_timeline
+            actual_output_path = Path(report.get("output_video", {}).get("path") or output_video_path)
+            try:
+                sidecar_path = actual_output_path.with_suffix(".tracks.json")
+                sidecar_path.write_text(json.dumps({"track_timeline": track_timeline}), encoding="utf-8")
+            except Exception as sidecar_err:
+                logger.warning(f"Failed saving track timeline sidecar for {job_id}: {sidecar_err}")
             job_record["status"] = "COMPLETED"
             job_record["progress_percent"] = 100.0
             job_record["result"] = report
             job_record["detected_events"] = report.get("temporal_summary", {}).get("detected_events", [])
-            job_record["video_filename"] = output_video_path.name
-            job_record["video_url"] = f"/api/videos/{output_video_path.name}"
+            job_record["video_filename"] = actual_output_path.name
+            job_record["video_url"] = f"/api/videos/{actual_output_path.name}"
             logger.info(f"Job {job_id} completed successfully. Events detected: {len(job_record['detected_events'])}")
 
     except Exception as e:
@@ -799,6 +835,9 @@ def process_sample_video(payload: ProcessVideoRequest):
         "elapsed_down_seconds": 0.0,
         "is_active_candidate": False,
         "events_detected_count": 0,
+        "total_active_tracks": 0,
+        "active_tracks": [],
+        "track_timeline": [],
         "detected_events": [],
         "cancelled": False,
         "error_message": None,
@@ -869,6 +908,9 @@ async def upload_and_process_video(
         "elapsed_down_seconds": 0.0,
         "is_active_candidate": False,
         "events_detected_count": 0,
+        "total_active_tracks": 0,
+        "active_tracks": [],
+        "track_timeline": [],
         "detected_events": [],
         "cancelled": False,
         "error_message": None,
@@ -911,6 +953,9 @@ def get_job_status(job_id: str):
         elapsed_down_seconds=job.get("elapsed_down_seconds", 0.0),
         is_active_candidate=job.get("is_active_candidate", False),
         events_detected_count=job.get("events_detected_count", 0),
+        total_active_tracks=job.get("total_active_tracks", 0),
+        active_tracks=job.get("active_tracks", []),
+        track_timeline=job.get("track_timeline", []) if job.get("status") == "COMPLETED" else [],
         detected_events=job.get("detected_events", []),
         error_message=job.get("error_message"),
         result=job.get("result"),
@@ -976,9 +1021,10 @@ def stream_annotated_video(video_filename: str):
     if not candidate.exists() or not candidate.is_file():
         raise HTTPException(status_code=404, detail=f"Video file not found: {video_filename}")
 
+    media_type = "video/webm" if candidate.suffix.lower() == ".webm" else "video/mp4"
     return FileResponse(
         path=str(candidate.resolve()),
-        media_type="video/mp4",
+        media_type=media_type,
         content_disposition_type="inline",
     )
 
@@ -1035,9 +1081,10 @@ def download_video_file(video_filename: str):
     if not target:
         raise HTTPException(status_code=404, detail=f"Video not found: {video_filename}")
 
+    media_type = "video/webm" if target.suffix.lower() == ".webm" else "video/mp4"
     return FileResponse(
         path=str(target.resolve()),
-        media_type="video/mp4",
+        media_type=media_type,
         filename=safe_name,
         content_disposition_type="attachment",
     )
@@ -1056,11 +1103,16 @@ def check_annotated_video(video_path: str):
     source_playable = ext in [".mp4", ".webm"]
 
     candidates = [
+        PROCESSED_DIR / f"annotated_{stem}.webm",
         PROCESSED_DIR / f"annotated_{stem}.mp4",
+        MCFD_PROCESSED_DIR / f"annotated_{stem_clean}.webm",
         MCFD_PROCESSED_DIR / f"annotated_{stem_clean}.mp4",
+        (DATA_DIR / "processed") / f"annotated_{stem}.webm",
         (DATA_DIR / "processed") / f"annotated_{stem}.mp4",
     ]
     p7_matches = sorted(
+        list(PROCESSED_DIR.glob(f"annotated_*_{stem}.webm")) +
+        list(PROCESSED_DIR.glob(f"annotated_*_{stem_clean}.webm")) +
         list(PROCESSED_DIR.glob(f"annotated_*_{stem}.mp4")) +
         list(PROCESSED_DIR.glob(f"annotated_*_{stem_clean}.mp4")),
         key=lambda x: x.stat().st_mtime,
@@ -1071,22 +1123,39 @@ def check_annotated_video(video_path: str):
     annotated_match = None
     for c in candidates:
         if c.exists() and c.is_file() and c.stat().st_size > 0:
+            # Prefer a browser-playable .webm sibling if present alongside an .mp4
+            if c.suffix.lower() == ".mp4":
+                webm_sibling = c.with_suffix(".webm")
+                if webm_sibling.exists() and webm_sibling.is_file() and webm_sibling.stat().st_size > 0:
+                    annotated_match = webm_sibling
+                    break
             annotated_match = c
             break
 
     # Resolve authoritative events from session jobs or benchmark registry
     matched_events = []
+    matched_track_timeline = []
     matched_job_id = None
     for j in reversed(list(JOBS.values())):
         j_path = Path(j.get("input_path", ""))
         if j_path.name == filename or j_path.stem == stem or j_path.stem == stem_clean:
             matched_events = j.get("detected_events", [])
+            matched_track_timeline = j.get("track_timeline", [])
             matched_job_id = j.get("job_id")
             break
 
     if not matched_events:
         reg_info = SAMPLE_METADATA_REGISTRY.get(filename, {})
         matched_events = reg_info.get("known_events", [])
+
+    if not matched_track_timeline and annotated_match is not None:
+        sidecar_path = annotated_match.with_suffix(".tracks.json")
+        if sidecar_path.exists() and sidecar_path.is_file():
+            try:
+                sidecar_data = json.loads(sidecar_path.read_text(encoding="utf-8"))
+                matched_track_timeline = sidecar_data.get("track_timeline", [])
+            except Exception as e:
+                logger.warning(f"Failed loading track timeline sidecar {sidecar_path}: {e}")
 
     rec_cam = SAMPLE_METADATA_REGISTRY.get(filename, {}).get("recommended_camera")
     if not rec_cam:
@@ -1108,6 +1177,7 @@ def check_annotated_video(video_path: str):
         "annotated_size_bytes": annotated_match.stat().st_size if annotated_match else 0,
         "is_benchmark_archive": "mcfd" in str(annotated_match) if annotated_match else False,
         "detected_events": matched_events,
+        "track_timeline": matched_track_timeline,
         "has_events": len(matched_events) > 0,
         "job_id": matched_job_id,
         "recommended_camera": rec_cam,

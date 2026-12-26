@@ -357,25 +357,28 @@ class PersonDownPipeline:
         return out
 
     @staticmethod
-    def _init_video_writer(
+    def _init_video_writer_with_path(
         output_path: Union[str, Path],
         fps: float,
         width: int,
         height: int,
-    ) -> Optional[cv2.VideoWriter]:
-        """Initializes a VideoWriter configured for HTML5 browser-compatible H.264 (avc1) first,
-        falling back to standard H.264, and then mp4v if H.264 encoding is unavailable."""
-        resolved_path = str(Path(output_path).resolve())
+    ) -> Tuple[Optional[cv2.VideoWriter], Path]:
+        """Initializes a browser-compatible VideoWriter.
+        Prefers H.264 (.mp4) when available, then VP80 (.webm) for environments
+        without an H.264 encoder (e.g. Linux opencv-python-headless), and finally mp4v."""
+        base_path = Path(output_path)
         candidates = []
         if os.name == "nt" and hasattr(cv2, "CAP_MSMF"):
-            candidates.append((cv2.CAP_MSMF, "avc1"))
+            candidates.append((cv2.CAP_MSMF, "avc1", base_path))
         candidates.extend([
-            (None, "avc1"),
-            (None, "H264"),
-            (None, "mp4v"),
+            (None, "avc1", base_path),
+            (None, "H264", base_path),
+            (None, "VP80", base_path.with_suffix(".webm")),
+            (None, "mp4v", base_path),
         ])
 
-        for backend, tag in candidates:
+        for backend, tag, target_path in candidates:
+            resolved_path = str(target_path.resolve())
             fourcc = cv2.VideoWriter_fourcc(*tag)
             try:
                 if backend is not None:
@@ -384,12 +387,24 @@ class PersonDownPipeline:
                     writer = cv2.VideoWriter(resolved_path, fourcc, fps, (width, height))
                 if writer.isOpened():
                     logger.info(f"Initialized VideoWriter with codec '{tag}' (backend={backend}) at {resolved_path}")
-                    return writer
+                    return writer, target_path
             except Exception as e:
                 logger.debug(f"VideoWriter attempt failed for {tag} ({backend}): {e}")
 
-        logger.warning(f"Could not open VideoWriter with any codec for {resolved_path}")
-        return None
+        logger.warning(f"Could not open VideoWriter with any codec for {base_path.resolve()}")
+        return None, base_path
+
+    @staticmethod
+    def _init_video_writer(
+        output_path: Union[str, Path],
+        fps: float,
+        width: int,
+        height: int,
+    ) -> Optional[cv2.VideoWriter]:
+        """Initializes a VideoWriter configured for HTML5 browser-compatible H.264 (avc1) first,
+        falling back to standard H.264, and then mp4v if H.264 encoding is unavailable."""
+        writer, _ = PersonDownPipeline._init_video_writer_with_path(output_path, fps, width, height)
+        return writer
 
     def process_video(
         self,
@@ -464,8 +479,8 @@ class PersonDownPipeline:
             smoothing_window=self.smoothing_window,
         )
 
-        # 5. Initialize Video Writer with Codec Fallbacks (H.264 / avc1 preferred for HTML5 browser playback)
-        writer = self._init_video_writer(output_path, video_fps, width, height)
+        # 5. Initialize Video Writer with Browser-Compatible Codec Fallbacks (H.264 .mp4, then VP80 .webm, then mp4v .mp4)
+        writer, output_path = self._init_video_writer_with_path(output_path, video_fps, width, height)
         if not writer or not writer.isOpened():
             cap.release()
             raise RuntimeError(f"Failed to create video writer at: {output_path.resolve()}")

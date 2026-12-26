@@ -92,6 +92,7 @@ class JobStatusResponse(BaseModel):
     events_detected_count: int = 0
     total_active_tracks: int = 0
     active_tracks: List[Dict[str, Any]] = Field(default_factory=list)
+    track_timeline: List[Dict[str, Any]] = Field(default_factory=list)
     detected_events: List[DetectedEventItem] = Field(default_factory=list)
     error_message: Optional[str] = None
     result: Optional[Dict[str, Any]] = None

@@ -63,6 +63,8 @@ document.addEventListener("DOMContentLoaded", () => {
   const telemPosture = document.getElementById("telemPosture");
   const telemZone = document.getElementById("telemZone");
   const telemTimer = document.getElementById("telemTimer");
+  const personWiseList = document.getElementById("personWiseList");
+  const personWiseCountBadge = document.getElementById("personWiseCountBadge");
 
   const videoPlayerWrapper = document.getElementById("videoPlayerWrapper");
   const videoPlaceholder = document.getElementById("videoPlaceholder");
@@ -149,6 +151,7 @@ document.addEventListener("DOMContentLoaded", () => {
   let cameraZonesData = {};
   let currentSelectedCam = "cam1";
   let activeJobEvents = [];
+  let activeTrackTimeline = [];
 
   // ==========================================================================
   // Audio Alarm Controller (Web Audio API)
@@ -653,7 +656,123 @@ document.addEventListener("DOMContentLoaded", () => {
     `).join("");
   }
 
+  function isConfirmedActivePersonTrack(trk) {
+    if (!trk) return false;
+    const trackStatus = String(trk.status || "").toUpperCase();
+    const posture = String(trk.posture || "UNKNOWN").toUpperCase();
+    return (
+      trackStatus === "CONFIRMED" &&
+      posture !== "UNVERIFIED_DETECTION" &&
+      posture !== "NO_DETECTION"
+    );
+  }
+
+  function renderPersonWiseList(tracks, emptyMessage = "No active tracked persons yet. Start the detection pipeline to view per-person posture and status.") {
+    if (!personWiseList) return;
+    const list = Array.isArray(tracks) ? tracks.filter(isConfirmedActivePersonTrack) : [];
+    list.sort((a, b) => Number(a.track_id ?? 0) - Number(b.track_id ?? 0));
+
+    if (personWiseCountBadge) {
+      personWiseCountBadge.textContent = `${list.length} Active Track${list.length === 1 ? "" : "s"}`;
+    }
+
+    personWiseList.innerHTML = "";
+    if (list.length === 0) {
+      const emptyEl = document.createElement("div");
+      emptyEl.className = "person-wise-empty";
+      emptyEl.textContent = emptyMessage;
+      personWiseList.appendChild(emptyEl);
+      return;
+    }
+
+    list.forEach((trk, idx) => {
+      const displayNumber = idx + 1;
+      const temporalState = trk.temporal_state || "NORMAL";
+      const posture = trk.posture || "UNKNOWN";
+      const zone = trk.zone || "OUTSIDE";
+      const trackStatus = trk.status || "CONFIRMED";
+      const elapsedDown = Number(trk.elapsed_down_seconds || 0);
+
+      const isPersonDown = temporalState === "PERSON_DOWN_CANDIDATE";
+      const isPreAlert = temporalState === "POSSIBLE_PERSON_DOWN";
+      const displayStatus = isPersonDown ? "PERSON DOWN" : posture;
+
+      const card = document.createElement("div");
+      card.className = "person-wise-item";
+      if (isPersonDown) card.classList.add("state-alert");
+      else if (isPreAlert) card.classList.add("state-warning");
+
+      const topRow = document.createElement("div");
+      topRow.className = "person-wise-row-top";
+
+      const heading = document.createElement("div");
+      heading.className = "person-wise-heading";
+
+      const title = document.createElement("span");
+      title.className = "person-wise-title";
+      title.textContent = `Person ${displayNumber}`;
+
+      const trackBadge = document.createElement("span");
+      trackBadge.className = "person-wise-track-id";
+      trackBadge.textContent = `Track ID: ${trk.track_id}`;
+
+      heading.appendChild(title);
+      heading.appendChild(trackBadge);
+
+      const pill = document.createElement("span");
+      pill.className = "person-wise-pill";
+      if (isPersonDown) pill.classList.add("pill-alert");
+      else if (isPreAlert) pill.classList.add("pill-warning");
+      else if (posture === "UNKNOWN") pill.classList.add("pill-neutral");
+      else pill.classList.add("pill-normal");
+      pill.textContent = displayStatus;
+
+      topRow.appendChild(heading);
+      topRow.appendChild(pill);
+
+      const meta = document.createElement("div");
+      meta.className = "person-wise-meta";
+      const parts = [
+        `Posture: ${posture}`,
+        `State: ${temporalState}`,
+        `Zone: ${zone}`,
+        `Track: ${trackStatus}`,
+      ];
+      if (elapsedDown > 0) {
+        parts.push(`Down: ${elapsedDown.toFixed(1)}s`);
+      }
+      meta.textContent = parts.join(" • ");
+
+      card.appendChild(topRow);
+      card.appendChild(meta);
+      personWiseList.appendChild(card);
+    });
+  }
+
+  function syncPersonWiseToVideoTime(currentTime) {
+    if (!activeTrackTimeline || activeTrackTimeline.length === 0) {
+      return false;
+    }
+    let lo = 0;
+    let hi = activeTrackTimeline.length - 1;
+    let bestIdx = 0;
+    const target = currentTime + 0.05;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (activeTrackTimeline[mid].time_seconds <= target) {
+        bestIdx = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    const entry = activeTrackTimeline[bestIdx];
+    renderPersonWiseList(entry ? (entry.active_tracks || []) : [], "0 people currently tracked in this frame.");
+    return true;
+  }
+
   function syncDashboardToVideoTime(currentTime) {
+    syncPersonWiseToVideoTime(currentTime);
     if (!activeJobEvents || activeJobEvents.length === 0) {
       if (statusBanner) {
         statusBanner.className = "status-banner state-normal";
@@ -815,6 +934,7 @@ document.addEventListener("DOMContentLoaded", () => {
       if (videoSourceSwitcher) videoSourceSwitcher.classList.add("hidden");
       if (btnLoadBenchmark) btnLoadBenchmark.classList.add("hidden");
       activeJobEvents = [];
+      activeTrackTimeline = [];
       renderEventsTable([]);
       resetTelemetryDisplay();
       alarmCtrl.silenceAlarm();
@@ -845,7 +965,14 @@ document.addEventListener("DOMContentLoaded", () => {
 
       // Authoritative event synchronization
       activeJobEvents = data.detected_events || [];
+      activeTrackTimeline = data.track_timeline || [];
       renderEventsTable(activeJobEvents);
+      if (activeTrackTimeline.length === 0) {
+        const emptyMsg = data.has_annotated
+          ? "Pre-rendered annotated video loaded (no saved track timeline). Click 'Start Detection Pipeline' to generate synchronized per-person tracks."
+          : "No active tracked persons yet. Start the detection pipeline to view per-person posture and status.";
+        renderPersonWiseList([], emptyMsg);
+      }
 
       // Configure mode switcher & benchmark button
       if (videoSourceSwitcher) {
@@ -1205,6 +1332,7 @@ document.addEventListener("DOMContentLoaded", () => {
     if (telemPosture) telemPosture.textContent = job.current_posture;
     if (telemZone) telemZone.textContent = job.current_zone;
     if (telemTimer) telemTimer.textContent = `${job.elapsed_down_seconds.toFixed(1)}s`;
+    renderPersonWiseList(job.active_tracks || [], "0 people currently tracked in current frame.");
 
     // Dynamic HUD Banner & Real-time Alarm
     const isCandidateActive = job.is_active_candidate || job.current_state === "PERSON_DOWN_CANDIDATE";
@@ -1253,6 +1381,10 @@ document.addEventListener("DOMContentLoaded", () => {
 
     currentJobResult = job.result;
     activeJobEvents = job.detected_events || [];
+    activeTrackTimeline = job.track_timeline || [];
+    if (!syncPersonWiseToVideoTime(0.0)) {
+      renderPersonWiseList(job.active_tracks || [], "0 people currently tracked in frame.");
+    }
 
     // Load annotated video
     if (job.result && job.result.output_video) {
@@ -1407,7 +1539,9 @@ document.addEventListener("DOMContentLoaded", () => {
 
   function resetTelemetryDisplay() {
     activeJobEvents = [];
+    activeTrackTimeline = [];
     alarmCtrl.silenceAlarm();
+    renderPersonWiseList([], "No active tracked persons yet. Start the detection pipeline to view per-person posture and status.");
     if (progressBarFill) progressBarFill.style.width = "0%";
     if (progressPercentText) progressPercentText.textContent = "0%";
     if (telemState) telemState.textContent = "NORMAL";
